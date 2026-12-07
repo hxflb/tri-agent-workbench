@@ -1,0 +1,5 @@
+{
+  "name": "tri-agent-browser-runtime",
+  "private": true,
+  "dependencies": { "@playwright/mcp": "0.0.86" }
+}

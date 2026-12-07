@@ -1,0 +1,3 @@
+- insert:
+    - id: workbench-live-stream
+      name: './dsh_live_stream.js'

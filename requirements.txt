@@ -1,0 +1,5 @@
+fastapi>=0.115,<1
+uvicorn[standard]>=0.34,<1
+pywebview==6.2.1; sys_platform == 'win32'
+markdown-it-py>=2.2,<5
+PyYAML>=6,<7
