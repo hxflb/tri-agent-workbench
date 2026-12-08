@@ -84,6 +84,7 @@ def _toml(value):
 
 def _mcp_server_args(mcp):
     script = Path(__file__).resolve().parents[1] / 'mcp_server.py'
+    args = ['--delegation-mcp'] if getattr(sys, 'frozen', False) else [str(script)]
     entries = [
         f'WORKBENCH_MCP_URL = {_toml(mcp["url"])}',
         f'WORKBENCH_MCP_SESSION = {_toml(mcp.get("session_id", ""))}',
@@ -99,7 +100,7 @@ def _mcp_server_args(mcp):
     # line. Auto approval keeps delegate_task usable without an interactive
     # approval channel; workbench permissions still gate the subtask itself.
     return ['-c', f'mcp_servers.workbench.command={_toml(sys.executable)}',
-            '-c', f'mcp_servers.workbench.args={json.dumps([str(script)], ensure_ascii=False)}',
+            '-c', f'mcp_servers.workbench.args={json.dumps(args, ensure_ascii=False)}',
             '-c', f'mcp_servers.workbench.env={{ {env} }}',
             '-c', 'mcp_servers.workbench.env_vars=["WORKBENCH_MCP_TOKEN"]',
             '-c', 'mcp_servers.workbench.default_tools_approval_mode="approve"',

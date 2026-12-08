@@ -22,7 +22,13 @@
   display: inline-grid; place-items: center; flex: none; border: 1px solid var(--line-strong);
   background: var(--accent-soft); color: var(--accent); border-radius: 10px;
 }
-.brand { height: 70px; gap: 11px; }
+.brand { height: 70px; gap: 11px; padding-inline: 11px; container-type: inline-size; }
+.brand-app-icon { display: block; flex: none; }
+.brand > :last-child { min-width: 0; }
+.brand > :last-child > * { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@container (max-width: 162px) {
+  .brand > .panel-toggle + .brand-app-icon { display: none; }
+}
 .brand-mark { width: 33px; height: 33px; }
 .brand strong { font-size: 16px; }
 .brand span { letter-spacing: .17em; color: var(--text-soft); }
@@ -31,7 +37,23 @@
 .sidebar .session-item.selected { background: var(--accent-soft); box-shadow: inset 3px 0 var(--accent); }
 .sidebar .section-label { margin-top: 12px; font-weight: 600; }
 .sidebar .empty { color: var(--muted); }
+.desktop-workbench { background: var(--sidebar); }
+.desktop-workbench > .sidebar { border-right: 0; }
+.desktop-workbench > .main-panel {
+  border: 1px solid var(--line);
+  border-radius: var(--surface-radius) 0 0 var(--surface-radius);
+}
+.desktop-workbench.sidebar-collapsed > .main-panel { border-bottom-left-radius: 0; }
+.desktop-workbench.right-pane-expanded > .main-panel {
+  border-right: 0;
+}
 .topbar { border-bottom: 1px solid var(--line); background: var(--canvas); }
+.conversation-topbar { flex-wrap: nowrap; }
+.conversation-topbar .conversation-title { min-width: 0; }
+.conversation-topbar .top-actions { flex: none; width: auto; border: 0; padding: 0; }
+.conversation-topbar .top-actions:empty { display: none; }
+.desktop-workbench .conversation-topbar { height: 48px; padding-block: 0; }
+.history-page-control { display: grid; justify-items: center; gap: 8px; margin-block: 12px; color: var(--muted); font-size: 13px; }
 .new-view { background: radial-gradient(ellipse at 50% 46%, var(--accent-soft) 0, transparent 60%), var(--canvas); }
 .welcome { gap: 10px; padding-bottom: clamp(20px, 3vh, 36px); }
 .welcome-emblem { width: 54px; height: 54px; margin-bottom: 4px; background: var(--panel); border-radius: 17px; box-shadow: var(--shadow); }

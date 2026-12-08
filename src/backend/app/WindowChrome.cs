@@ -1,5 +1,6 @@
 using System;
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
 
@@ -25,12 +26,14 @@ partial class PanelWindow {
     const int CaptionHit = 2;
     const int LeftHit = 10, RightHit = 11, TopHit = 12, TopLeftHit = 13, TopRightHit = 14;
     const int BottomHit = 15, BottomLeftHit = 16, BottomRightHit = 17;
-    static readonly Font WindowTitleFont = new Font("Segoe UI", 9F, FontStyle.Bold);
-    static readonly Font WindowMarkFont = new Font("Segoe UI", 8F, FontStyle.Bold);
-    CaptionButton minimizeWindow, maximizeWindow, closeWindow;
+    CaptionButton sidebarWindow, minimizeWindow, maximizeWindow, closeWindow;
+    bool sidebarExpanded = true;
     ResizeSurface resizeSurface;
     bool calculatingClientBounds;
     readonly ToolTip captionTips = new ToolTip();
+    readonly PaneHint paneHint = new PaneHint();
+    readonly Timer paneHintDelay = new Timer { Interval = 500 };
+    Button paneHintAnchor;
 
     [StructLayout(LayoutKind.Sequential)]
     struct MinMaxInfo {
@@ -77,13 +80,14 @@ partial class PanelWindow {
             base.OnHandleCreated(args);
             SetLayeredWindowAttributes(Handle, 0, 1, 2);
         }
-        public void LayoutEdges(int edge, int titleHeight) {
+        public void LayoutEdges(int edge, int titleHeight, int rightGrip) {
             Visible = edge > 0;
             if (edge == 0) return;
             Bounds = owner.ClientRectangle;
             var frame = new Region(ClientRectangle);
             frame.Exclude(new Rectangle(edge, edge, Math.Max(0, Width - 2 * edge), Math.Max(0, Height - 2 * edge)));
-            frame.Exclude(new Rectangle(0, 0, Math.Max(0, Width - edge), titleHeight));
+            frame.Exclude(new Rectangle(edge, 0, Math.Max(0, Width - 2 * edge), titleHeight));
+            frame.Exclude(new Rectangle(Width - edge, titleHeight, edge - rightGrip, Math.Max(0, Height - titleHeight - edge)));
             Region = frame;
         }
         protected override void WndProc(ref Message message) {
@@ -95,11 +99,36 @@ partial class PanelWindow {
         }
     }
 
+    sealed class PaneHint : Form {
+        const int ToolWindow = 0x00000080;
+        const int NoActivate = 0x08000000;
+
+        public PaneHint() {
+            FormBorderStyle = FormBorderStyle.None;
+            StartPosition = FormStartPosition.Manual;
+            ShowInTaskbar = false;
+            AutoScaleMode = AutoScaleMode.None;
+            Font = ChromeFont;
+            DoubleBuffered = true;
+        }
+
+        protected override bool ShowWithoutActivation { get { return true; } }
+
+        protected override CreateParams CreateParams {
+            get {
+                var parameters = base.CreateParams;
+                parameters.ExStyle |= ToolWindow | NoActivate;
+                return parameters;
+            }
+        }
+    }
+
     sealed class CaptionButton : Button {
         readonly string action;
         Color hoverColor, pressedColor;
 
         public bool Restore { get; set; }
+        public bool Expanded { get; set; }
         protected override bool ShowFocusCues { get { return false; } }
 
         public CaptionButton(string action) {
@@ -122,12 +151,22 @@ partial class PanelWindow {
         protected override void OnPaint(PaintEventArgs args) {
             bool hovered = Enabled && ClientRectangle.Contains(PointToClient(MousePosition));
             bool pressed = hovered && Capture && (MouseButtons & MouseButtons.Left) != 0;
-            args.Graphics.Clear(pressed ? pressedColor : hovered ? hoverColor : BackColor);
+            PaintFace(args.Graphics, hovered, pressed);
             var center = new Point(Width / 2, Height / 2);
             int half = Math.Max(4, Height / 8);
             bool closeHover = action == "close" && hovered;
             using (var pen = new Pen(closeHover ? Color.White : ForeColor, Math.Max(1F, Height / 30F))) {
-                if (action == "minimize") args.Graphics.DrawLine(pen, center.X - half, center.Y, center.X + half, center.Y);
+                if (action == "sidebar") {
+                    float scale = Height / 34f;
+                    pen.Width = 1.275f * scale;
+                    args.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                    args.Graphics.DrawRectangle(pen, center.X - 6.75f * scale, center.Y - 5.25f * scale, 13.5f * scale, 10.5f * scale);
+                    args.Graphics.DrawLine(pen, center.X - 2.25f * scale, center.Y - 5.25f * scale, center.X - 2.25f * scale, center.Y + 5.25f * scale);
+                    if (Expanded) {
+                        using (var fill = new SolidBrush(pen.Color))
+                            args.Graphics.FillRectangle(fill, center.X - 5.25f * scale, center.Y - 3.75f * scale, 1.5f * scale, 7.5f * scale);
+                    }
+                } else if (action == "minimize") args.Graphics.DrawLine(pen, center.X - half, center.Y, center.X + half, center.Y);
                 else if (action == "close") {
                     args.Graphics.DrawLine(pen, center.X - half, center.Y - half, center.X + half, center.Y + half);
                     args.Graphics.DrawLine(pen, center.X - half, center.Y + half, center.X + half, center.Y - half);
@@ -141,6 +180,15 @@ partial class PanelWindow {
             }
         }
 
+        void PaintFace(Graphics graphics, bool hovered, bool pressed) {
+            var fill = pressed ? pressedColor : hovered ? hoverColor : BackColor;
+            if (action != "sidebar" || !hovered) { graphics.Clear(fill); return; }
+            graphics.Clear(BackColor);
+            int inset = Math.Max(1, (int)Math.Round(4 * Height / 34.0));
+            int radius = Math.Max(1, (int)Math.Round(8 * Height / 34.0));
+            FillRound(graphics, Rectangle.Inflate(ClientRectangle, -inset, -inset), fill, radius);
+        }
+
         protected override void OnMouseEnter(EventArgs args) { base.OnMouseEnter(args); Invalidate(); }
         protected override void OnMouseLeave(EventArgs args) { base.OnMouseLeave(args); Invalidate(); }
         protected override void OnMouseDown(MouseEventArgs args) { base.OnMouseDown(args); Invalidate(); }
@@ -149,48 +197,134 @@ partial class PanelWindow {
     }
 
     void InitializeWindowChrome() {
+        sidebarWindow = new CaptionButton("sidebar");
+        AttachPaneHint(sidebarWindow);
+        paneHintDelay.Tick += (sender, args) => {
+            paneHintDelay.Stop();
+            var anchor = paneHintAnchor;
+            if (anchor != null && anchor.Visible && anchor.ClientRectangle.Contains(anchor.PointToClient(MousePosition)))
+                ShowPaneHint(anchor);
+        };
+        paneHint.Paint += (sender, args) => {
+            FillRound(args.Graphics, paneHint.ClientRectangle, palette.Surface, ChromeSize(8), palette.Line);
+            TextRenderer.DrawText(args.Graphics, paneHint.Text, paneHint.Font, paneHint.ClientRectangle, palette.Text,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+        };
+        Deactivate += (sender, args) => HidePaneHint();
+        VisibleChanged += (sender, args) => { if (!Visible) HidePaneHint(); };
+        sidebarWindow.Click += (sender, args) => {
+            sidebarExpanded = !sidebarExpanded;
+            SyncSidebarChrome();
+        };
         minimizeWindow = new CaptionButton("minimize") { AccessibleName = "最小化" };
         maximizeWindow = new CaptionButton("maximize") { AccessibleName = "最大化" };
-        closeWindow = new CaptionButton("close") { AccessibleName = "关闭" };
+        closeWindow = new CaptionButton("close") { AccessibleName = "关闭到托盘" };
         minimizeWindow.Click += (sender, args) => WindowState = FormWindowState.Minimized;
         maximizeWindow.Click += (sender, args) => WindowState = WindowState == FormWindowState.Maximized ? FormWindowState.Normal : FormWindowState.Maximized;
         closeWindow.Click += (sender, args) => Close();
         captionTips.SetToolTip(minimizeWindow, "最小化");
-        captionTips.SetToolTip(closeWindow, "关闭");
-        Controls.AddRange(new Control[] {minimizeWindow, maximizeWindow, closeWindow});
+        captionTips.SetToolTip(closeWindow, "关闭到托盘");
+        Controls.AddRange(new Control[] {sidebarWindow, minimizeWindow, maximizeWindow, closeWindow});
         resizeSurface = new ResizeSurface(this);
         Controls.Add(resizeSurface);
         resizeSurface.BringToFront();
-        Disposed += (sender, args) => captionTips.Dispose();
+        Disposed += (sender, args) => { captionTips.Dispose(); paneHintDelay.Dispose(); paneHint.Dispose(); };
         LayoutWindowChrome();
         ApplyWindowChromeColors();
+        SyncSidebarChrome();
+    }
+
+    void SyncSidebarChrome() {
+        if (paneHintAnchor == sidebarWindow) HidePaneHint();
+        sidebarWindow.Visible = workbench;
+        sidebarWindow.Expanded = sidebarExpanded;
+        string label = sidebarExpanded ? "收起历史会话栏" : "打开历史会话栏";
+        sidebarWindow.AccessibleName = label;
+        sidebarWindow.Invalidate();
+        if (workbench && chat.CoreWebView2 != null)
+            chat.CoreWebView2.PostWebMessageAsJson(Json.Serialize(new { type = "sidebar-visibility", expanded = sidebarExpanded }));
+    }
+
+    void AttachPaneHint(Button button) {
+        button.MouseEnter += (sender, args) => {
+            HidePaneHint();
+            paneHintAnchor = button;
+            paneHintDelay.Start();
+        };
+        EventHandler hide = (sender, args) => { if (paneHintAnchor == button) HidePaneHint(); };
+        button.MouseLeave += hide;
+        button.MouseDown += (sender, args) => hide(sender, args);
+        button.VisibleChanged += hide;
+        button.Disposed += hide;
+    }
+
+    void ShowPaneHint(Button button) {
+        paneHintAnchor = button;
+        paneHint.Text = button.AccessibleName;
+        var textSize = TextRenderer.MeasureText(paneHint.Text, paneHint.Font);
+        int width = textSize.Width + ChromeSize(16);
+        var anchor = RectangleToClient(button.RectangleToScreen(button.ClientRectangle));
+        int left = button == sidebarWindow ? ChromeSize(8) : anchor.Right - width;
+        var location = PointToScreen(new Point(left, anchor.Bottom + ChromeSize(4)));
+        paneHint.Bounds = new Rectangle(location, new Size(width, textSize.Height + ChromeSize(8)));
+        using (var shape = RoundedPath(new Rectangle(0, 0, paneHint.Width + 1, paneHint.Height + 1), ChromeSize(8)))
+            paneHint.Region = new Region(shape);
+        if (!paneHint.Visible) paneHint.Show(this);
+        paneHint.Invalidate();
+    }
+
+    void HidePaneHint() {
+        paneHintAnchor = null;
+        paneHintDelay.Stop();
+        paneHint.Hide();
     }
 
     void ApplyWindowChromeColors() {
-        BackColor = palette.Canvas;
+        BackColor = palette.Sidebar;
+        split.Panel1.BackColor = palette.Sidebar;
+        paneHint.BackColor = palette.Surface;
+        paneHint.Invalidate();
+        sidebarWindow.ApplyColors(palette);
         minimizeWindow.ApplyColors(palette);
         maximizeWindow.ApplyColors(palette);
         closeWindow.ApplyColors(palette);
-        chat.DefaultBackgroundColor = palette.Canvas;
+        chat.DefaultBackgroundColor = palette.Sidebar;
         Invalidate();
     }
 
-    int ChromeSize(int logical) {
+    int WindowDpi() {
         uint dpi = 96;
         if (IsHandleCreated) {
             try { dpi = GetDpiForWindow(Handle); } catch (EntryPointNotFoundException) { }
         }
-        return (logical * (int)(dpi == 0 ? 96 : dpi) + 48) / 96;
+        return (int)(dpi == 0 ? 96 : dpi);
+    }
+
+    int ChromeSize(int logical) { return (logical * WindowDpi() + 48) / 96; }
+
+    int RightResizeGrip { get { return WindowState == FormWindowState.Maximized ? 0 : ChromeSize(4); } }
+
+    void UpdateRightResizeGutter() {
+        int grip = RightResizeGrip;
+        var chatPadding = new Padding(0, 0, split.Panel2Collapsed ? grip : 0, 0);
+        if (split.Panel1.Padding != chatPadding) split.Panel1.Padding = chatPadding;
+        var framePadding = new Padding(1, Math.Max(1, WindowDpi() / 96), Math.Max(1, grip), 1);
+        if (rightFrame.Padding != framePadding) rightFrame.Padding = framePadding;
     }
 
     void LayoutWindowChrome() {
         if (closeWindow == null) return;
+        HidePaneHint();
         bool maximized = WindowState == FormWindowState.Maximized;
         int edge = maximized ? 0 : ChromeSize(6);
         int titleHeight = ChromeSize(34);
         int buttonWidth = ChromeSize(44);
+        sidebarWindow.SetBounds(0, 0, buttonWidth, titleHeight);
         Padding = new Padding(0, titleHeight, 0, 0);
-        if (resizeSurface != null) resizeSurface.LayoutEdges(edge, Padding.Top);
+        UpdateRightResizeGutter();
+        int stripHeight = ChromeSize(WorkspaceHeaderHeight);
+        foreach (var pane in panes.Values) pane.Tabs.SetStripHeight(stripHeight);
+        if (resizeSurface != null) resizeSurface.LayoutEdges(edge, Padding.Top, RightResizeGrip);
         closeWindow.SetBounds(ClientSize.Width - buttonWidth, 0, buttonWidth, titleHeight);
         maximizeWindow.SetBounds(closeWindow.Left - buttonWidth, 0, buttonWidth, titleHeight);
         minimizeWindow.SetBounds(maximizeWindow.Left - buttonWidth, 0, buttonWidth, titleHeight);
@@ -228,32 +362,13 @@ partial class PanelWindow {
         LayoutWindowChrome();
     }
 
-    protected override void OnPaint(PaintEventArgs args) {
-        base.OnPaint(args);
-        if (closeWindow == null || ClientSize.Width < 2 || ClientSize.Height < 2) return;
-        using (var strip = new SolidBrush(palette.Sidebar))
-        using (var line = new Pen(palette.Line)) {
-            args.Graphics.FillRectangle(strip, 0, 0, ClientSize.Width, Padding.Top);
-            args.Graphics.DrawLine(line, 0, Padding.Top - 1, ClientSize.Width, Padding.Top - 1);
-        }
-        int markSize = ChromeSize(22);
-        var badge = new Rectangle(Padding.Left + ChromeSize(9), closeWindow.Top + (closeWindow.Height - markSize) / 2, markSize, markSize);
-        FillRound(args.Graphics, badge, palette.Primary, ChromeSize(5));
-        var center = TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding;
-        TextRenderer.DrawText(args.Graphics, "TA", WindowMarkFont, badge, palette.PrimaryText, center);
-        int titleLeft = badge.Right + ChromeSize(8);
-        var title = new Rectangle(titleLeft, closeWindow.Top, Math.Max(0, minimizeWindow.Left - titleLeft - ChromeSize(8)), closeWindow.Height);
-        TextRenderer.DrawText(args.Graphics, Text, WindowTitleFont, title, palette.Text,
-            TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
-    }
-
-    static int ChromeHitTest(Point position, Size size, Padding inset, int resizeBorder) {
+    static int ChromeHitTest(Point position, Size size, Padding inset, int resizeBorder, int rightGrip) {
         if (resizeBorder > 0) {
             bool left = position.X < resizeBorder, right = position.X >= size.Width - resizeBorder;
             if (position.Y < resizeBorder) return left ? TopLeftHit : right ? TopRightHit : TopHit;
             if (position.Y >= size.Height - resizeBorder) return left ? BottomLeftHit : right ? BottomRightHit : BottomHit;
             if (left) return LeftHit;
-            if (right) return RightHit;
+            if (right && (position.Y < inset.Top || position.X >= size.Width - rightGrip)) return RightHit;
         }
         return position.Y < inset.Top ? CaptionHit : ClientHit;
     }
@@ -288,13 +403,16 @@ partial class PanelWindow {
         if (message.Msg == NonClientHitTest && closeWindow != null) {
             long coordinates = message.LParam.ToInt64();
             var position = PointToClient(new Point(unchecked((short)coordinates), unchecked((short)(coordinates >> 16))));
-            int hit = ChromeHitTest(position, ClientSize, Padding, WindowState == FormWindowState.Maximized ? 0 : ChromeSize(6));
-            if (hit == CaptionHit && (minimizeWindow.Bounds.Contains(position) || maximizeWindow.Bounds.Contains(position) || closeWindow.Bounds.Contains(position))) hit = ClientHit;
+            int hit = ChromeHitTest(position, ClientSize, Padding, WindowState == FormWindowState.Maximized ? 0 : ChromeSize(6), RightResizeGrip);
+            if (hit == CaptionHit && ((sidebarWindow.Visible && sidebarWindow.Bounds.Contains(position)) || minimizeWindow.Bounds.Contains(position) || maximizeWindow.Bounds.Contains(position) || closeWindow.Bounds.Contains(position))) hit = ClientHit;
             message.Result = (IntPtr)hit;
             return;
         }
         base.WndProc(ref message);
         if (message.Msg == DwmCompositionChangedMessage) ApplyWindowEffects(message.HWnd);
-        if (message.Msg == DpiChangedMessage) LayoutWindowChrome();
+        if (message.Msg == DpiChangedMessage) {
+            LayoutWindowChrome();
+            RefreshPane(false);
+        }
     }
 }

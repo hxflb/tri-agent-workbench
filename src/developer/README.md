@@ -30,6 +30,18 @@ node developer/tests/frontend/console-layout.smoke.cjs  # 构建后运行；需�
 
 排查停止和重发时，先用[调度器测试](tests/backend/test_dispatcher.py)验证原编排能否接续，再用 [Edge 模拟回归](tests/frontend/console-layout.smoke.cjs)检查单 Agent 直停、多 Agent 菜单和草稿保留。实际 CLI 是否能清理进程并继续对话，须另用临时会话验收。
 
+### Windows 单文件打包
+
+从仓库根目录在 Windows x64 上运行下列命令。构建机需要 64 位 Python（已验证 3.13）、Node.js 和 npm，以及可用的 Windows .NET Framework 编译器和 WinMetadata。脚本在 `src/.runtime/windows-package/` 创建独立 Python 环境，构建前端和原生宿主，并使用 PyInstaller 生成无控制台的单文件 EXE：
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\src\developer\scripts\build-windows.ps1
+```
+
+输出为 `release/Tri-Agent-Workbench-Windows-x64.exe`，脚本会打印 SHA-256。脚本不签名、不创建 GitHub Release，也不上传产物。桌面入口是 [`desktop.py`](../desktop.py)，不要直接运行内部 `PanelWindow.exe`。
+
+验收时将 EXE 单独复制到源代码之外的目录，使用独立数据目录测试，避免打开真实会话：检查首页及本地 API、标题栏关闭到托盘、重复启动唤回原窗口、托盘退出后的进程状态，以及打包后两个 MCP 入口的 stdio 握手。标准桌面启动不需要 Python 或 Node.js 在 `PATH`；独立 Playwright 工具仍需 Node.js。真实模型和 CLI 需单独验收。
+
 ### 原生窗口回归（Windows 交互桌面）
 
 在 `src/` 执行以下命令。[窗口测试](tests/backend/check-window-chrome.ps1)会短暂显示独立的测试窗口，检查边缘像素、按钮位置、八个缩放方向及最大化/还原，不需要登录模型。测试时请勿遮挡或操作测试窗口。

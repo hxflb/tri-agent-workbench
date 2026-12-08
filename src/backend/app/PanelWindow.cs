@@ -20,18 +20,114 @@ partial class PanelWindow : Form {
     static readonly Font ChromeFont = new Font("Segoe UI", 9F);
     static readonly Font HeadingFont = new Font("Segoe UI", 13F, FontStyle.Bold);
     const int TabLimit = 20;
-    readonly SplitContainer split = new SplitContainer { Dock = DockStyle.Fill };
+    const int WorkspaceHeaderHeight = 48;
+    const int LauncherActionHeight = 42;
+    const int LauncherSearchHeight = 69;
+    const int ConversationSideMinimum = 500;
+    const int RightPaneMinimum = 330;
+    const int WindowMinimumWidth = 800;
+    readonly WorkspaceSplit split = new WorkspaceSplit { Dock = DockStyle.Fill };
+    readonly RightPaneFrame rightFrame = new RightPaneFrame();
     readonly WebView2 chat = new WebView2 { Dock = DockStyle.Fill };
     readonly Dictionary<string, Pane> panes = new Dictionary<string, Pane>();
     readonly SemaphoreSlim operations = new SemaphoreSlim(1);
     readonly string profile = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "TriAgentWorkbench", "panel-data");
     readonly string entry;
+    EventWaitHandle exitSignal;
+    readonly NotifyIcon trayIcon = new NotifyIcon();
+    readonly Icon workbenchIcon;
+    readonly Icon smallWorkbenchIcon;
+    readonly TrayContextMenu trayMenu = new TrayContextMenu();
+    readonly CompletionNotification completionNotification = new CompletionNotification();
+    bool exiting;
     Task<CoreWebView2Environment> environment;
     string selected = "";
     string draftWorkspace = "";
     bool workbench = true;
     int panelWidth = 600;
+    bool arrangingRightPane;
     PanelPalette palette = new PanelPalette(false);
+
+    sealed class WorkspaceSplit : Panel {
+        public readonly Panel Panel1 = new Panel { Cursor = Cursors.Default };
+        public readonly Panel Panel2 = new Panel { Cursor = Cursors.Default };
+        public bool Panel2Collapsed { get; private set; }
+        public int Panel1MinSize { get; set; }
+        public int Panel2MinSize { get; set; }
+        public int SplitterWidth { get { return 4; } }
+        public Rectangle SplitterRectangle { get { return new Rectangle(Panel1.Right, 0, SplitterWidth, ClientSize.Height); } }
+        public event EventHandler SplitterMoved;
+        bool dragging;
+        int dragOffset;
+
+        public WorkspaceSplit() {
+            DoubleBuffered = true;
+            ResizeRedraw = true;
+            Panel2Collapsed = true;
+            Panel2.Visible = false;
+            Controls.Add(Panel1);
+            Controls.Add(Panel2);
+        }
+
+        int AvailableWidth { get { return Math.Max(0, ClientSize.Width - SplitterWidth); } }
+        int MaxDistance { get { return Math.Max(0, AvailableWidth - Panel2MinSize); } }
+
+        public int SplitterDistance {
+            get { return Panel1.Width; }
+            set {
+                int distance = ClampDistance(value);
+                if (Panel2Collapsed || distance == SplitterDistance) return;
+                LayoutPanels(true, distance);
+                if (SplitterMoved != null) SplitterMoved(this, EventArgs.Empty);
+            }
+        }
+
+        int ClampDistance(int distance) {
+            return Math.Min(MaxDistance, Math.Max(Panel1MinSize, distance));
+        }
+
+        public void LayoutPanels(bool expanded, int distance) {
+            Panel2Collapsed = !expanded;
+            int left = expanded ? ClampDistance(distance) : ClientSize.Width;
+            int height = ClientSize.Height;
+            var oldDivider = SplitterRectangle;
+            if (!expanded) {
+                if (dragging) Capture = false;
+                Panel2.Hide();
+            } else {
+                int rightStart = left + SplitterWidth;
+                Panel2.SetBounds(rightStart, 0, AvailableWidth - left, height);
+            }
+            Panel1.SetBounds(0, 0, left, height);
+            if (expanded) Panel2.Show();
+            Cursor = expanded && MaxDistance > Panel1MinSize ? Cursors.VSplit : Cursors.Default;
+            if (oldDivider != SplitterRectangle) Invalidate(Rectangle.Union(oldDivider, SplitterRectangle));
+        }
+
+        protected override void OnMouseDown(MouseEventArgs args) {
+            base.OnMouseDown(args);
+            if (args.Button != MouseButtons.Left || Panel2Collapsed || MaxDistance <= Panel1MinSize ||
+                !SplitterRectangle.Contains(args.Location)) return;
+            dragOffset = args.X - SplitterDistance;
+            dragging = true;
+            Capture = true;
+        }
+
+        protected override void OnMouseMove(MouseEventArgs args) {
+            base.OnMouseMove(args);
+            if (dragging) SplitterDistance = args.X - dragOffset;
+        }
+
+        protected override void OnMouseUp(MouseEventArgs args) {
+            base.OnMouseUp(args);
+            if (dragging && args.Button == MouseButtons.Left) Capture = false;
+        }
+
+        protected override void OnMouseCaptureChanged(EventArgs args) {
+            if (!Capture) dragging = false;
+            base.OnMouseCaptureChanged(args);
+        }
+    }
 
     sealed class PanelPalette {
         public readonly Color Canvas, Sidebar, Surface, Subtle, Hover, Text, Soft, Line, Accent, Primary, PrimaryText;
@@ -51,16 +147,21 @@ partial class PanelWindow : Form {
         }
     }
 
+    static GraphicsPath RoundedPath(Rectangle bounds, int radius) {
+        int diameter = Math.Min(radius * 2, Math.Min(bounds.Width - 1, bounds.Height - 1));
+        var path = new GraphicsPath();
+        path.AddArc(bounds.Left, bounds.Top, diameter, diameter, 180, 90);
+        path.AddArc(bounds.Right - diameter - 1, bounds.Top, diameter, diameter, 270, 90);
+        path.AddArc(bounds.Right - diameter - 1, bounds.Bottom - diameter - 1, diameter, diameter, 0, 90);
+        path.AddArc(bounds.Left, bounds.Bottom - diameter - 1, diameter, diameter, 90, 90);
+        path.CloseFigure();
+        return path;
+    }
+
     static void FillRound(Graphics graphics, Rectangle bounds, Color color, int radius, Color? border = null) {
         if (bounds.Width < 2 || bounds.Height < 2) return;
-        int diameter = Math.Min(radius * 2, Math.Min(bounds.Width - 1, bounds.Height - 1));
-        using (var path = new GraphicsPath())
+        using (var path = RoundedPath(bounds, radius))
         using (var brush = new SolidBrush(color)) {
-            path.AddArc(bounds.Left, bounds.Top, diameter, diameter, 180, 90);
-            path.AddArc(bounds.Right - diameter - 1, bounds.Top, diameter, diameter, 270, 90);
-            path.AddArc(bounds.Right - diameter - 1, bounds.Bottom - diameter - 1, diameter, diameter, 0, 90);
-            path.AddArc(bounds.Left, bounds.Bottom - diameter - 1, diameter, diameter, 90, 90);
-            path.CloseFigure();
             var oldMode = graphics.SmoothingMode;
             graphics.SmoothingMode = SmoothingMode.AntiAlias;
             graphics.FillPath(brush, path);
@@ -82,7 +183,7 @@ partial class PanelWindow : Form {
     }
 
     static Panel AddressField(TextBox address, bool rounded = false) {
-        var field = new Panel { Dock = DockStyle.Fill, Margin = new Padding(4, 4, 6, 4), Padding = new Padding(9, 6, 9, 4), Tag = rounded ? "launcher-field" : "field" };
+        var field = new Panel { Dock = DockStyle.Fill, Margin = new Padding(4, 4, 6, 4), Padding = new Padding(9, 6, 9, 4), Tag = "field" };
         field.Controls.Add(address);
         field.Paint += (sender, args) => {
             var bounds = field.ClientRectangle;
@@ -96,39 +197,152 @@ partial class PanelWindow : Form {
         return field;
     }
 
-    sealed class LauncherCard : TableLayoutPanel {
+    sealed class LauncherSearch : Panel {
+        readonly TextBox address;
+        readonly int dpi;
+        Bitmap shadow;
         public PanelPalette Colors;
+
+        public LauncherSearch(TextBox address, int dpi) {
+            this.address = address;
+            this.dpi = dpi;
+            DoubleBuffered = true;
+            ResizeRedraw = true;
+            Margin = Padding.Empty;
+            address.Dock = DockStyle.None;
+            Controls.Add(address);
+        }
+
+        int Scale(int logical) { return (logical * dpi + 48) / 96; }
+
+        Rectangle PillBounds {
+            get { return new Rectangle(Scale(11), Scale(8), Width - Scale(22), Scale(46)); }
+        }
+
+        protected override void OnLayout(LayoutEventArgs args) {
+            base.OnLayout(args);
+            if (address == null) return;
+            var pill = PillBounds;
+            int left = pill.Left + Scale(41);
+            address.SetBounds(left, pill.Top + (pill.Height - address.PreferredHeight) / 2,
+                Math.Max(1, pill.Right - Scale(17) - left), address.PreferredHeight);
+        }
 
         protected override void OnPaintBackground(PaintEventArgs args) {
             if (Colors == null) { base.OnPaintBackground(args); return; }
-            args.Graphics.Clear(Colors.Canvas);
-            FillRound(args.Graphics, ClientRectangle, Colors.Subtle, 16, Colors.Line);
+            var graphics = args.Graphics;
+            var pill = PillBounds;
+            graphics.Clear(Colors.Canvas);
+            if (pill.Width < 2 || pill.Height < 2) return;
+            if (shadow == null || shadow.Size != ClientSize) {
+                var rendered = RenderShadow(pill);
+                if (shadow != null) shadow.Dispose();
+                shadow = rendered;
+            }
+            graphics.DrawImageUnscaled(shadow, 0, 0);
+            FillRound(graphics, pill, Colors.Surface, pill.Height / 2, Colors.Line);
+            graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            float left = pill.Left + Scale(16), top = pill.Top + (pill.Height - Scale(16)) / 2f;
+            using (var pen = new Pen(Colors.Soft, Math.Max(1f, dpi / 64f)) { EndCap = LineCap.Round }) {
+                graphics.DrawEllipse(pen, left, top, Scale(11), Scale(11));
+                graphics.DrawLine(pen, left + Scale(9), top + Scale(9), left + Scale(15), top + Scale(15));
+            }
+        }
+
+        Bitmap RenderShadow(Rectangle pill) {
+            var bitmap = new Bitmap(Width, Height, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+            var pixels = bitmap.LockBits(ClientRectangle, System.Drawing.Imaging.ImageLockMode.WriteOnly, bitmap.PixelFormat);
+            var row = new int[Width];
+            double scale = dpi / 96.0;
+            double radius = (pill.Height - 1) / 2.0;
+            double centerY = pill.Top + radius;
+            int left = Math.Max(0, pill.Left - Scale(10)), right = Math.Min(Width, pill.Right + Scale(10));
+            try {
+                for (int rowIndex = 0; rowIndex < Height; rowIndex++) {
+                    double ambientY = rowIndex - centerY - 5 * scale;
+                    double contactY = rowIndex - centerY - scale;
+                    for (int column = left; column < right; column++) {
+                        double horizontal = Math.Max(0, Math.Max(pill.Left + radius - column, column - (pill.Right - 1 - radius)));
+                        double ambientDistance = Math.Sqrt(horizontal * horizontal + ambientY * ambientY) - radius + 4 * scale;
+                        double contactDistance = Math.Sqrt(horizontal * horizontal + contactY * contactY) - radius;
+                        double ambient = ShadowCoverage(ambientDistance / (6 * scale)) * 0.20;
+                        double contact = ShadowCoverage(contactDistance / (1.5 * scale)) * (13.0 / 255);
+                        row[column] = (int)Math.Round(255 * (ambient + contact * (1 - ambient))) << 24;
+                    }
+                    Marshal.Copy(row, 0, IntPtr.Add(pixels.Scan0, rowIndex * pixels.Stride), Width);
+                }
+            } finally { bitmap.UnlockBits(pixels); }
+            return bitmap;
+        }
+
+        static double ShadowCoverage(double distance) {
+            if (distance >= 3) return 0;
+            if (distance <= -3) return 1;
+            return 1 / (1 + Math.Exp(distance * (1.5976 + 0.07056 * distance * distance)));
+        }
+
+        protected override void Dispose(bool disposing) {
+            if (disposing && shadow != null) {
+                shadow.Dispose();
+                shadow = null;
+            }
+            base.Dispose(disposing);
+        }
+
+        protected override void OnMouseDown(MouseEventArgs args) {
+            base.OnMouseDown(args);
+            if (args.Button == MouseButtons.Left && PillBounds.Contains(args.Location)) address.Focus();
         }
     }
 
     sealed class LauncherButton : Button {
+        readonly string icon;
         public PanelPalette Colors;
 
-        public LauncherButton() {
+        public LauncherButton(string icon) {
+            this.icon = icon;
             SetStyle(ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
         }
 
         protected override void OnPaint(PaintEventArgs args) {
             if (Colors == null) { base.OnPaint(args); return; }
-            bool primary = (string)Tag == "primary";
             bool hovered = Enabled && ClientRectangle.Contains(PointToClient(MousePosition));
-            var fill = !Enabled ? Colors.Subtle : hovered ? (primary ? Colors.Soft : Colors.Hover)
-                : primary ? Colors.Primary : Colors.Surface;
-            Color? border = Focused && ShowFocusCues ? Colors.Accent : primary && Enabled ? (Color?)null : Colors.Line;
-            args.Graphics.Clear(Colors.Subtle);
-            FillRound(args.Graphics, ClientRectangle, fill, 9, border);
-            TextRenderer.DrawText(args.Graphics, Text, Font, ClientRectangle,
-                !Enabled ? Colors.Soft : primary ? Colors.PrimaryText : Colors.Text,
-                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+            bool pressed = hovered && Capture && (MouseButtons & MouseButtons.Left) != 0;
+            var fill = !Enabled ? Colors.Subtle : pressed ? Colors.Line : hovered ? Colors.Hover : Colors.Surface;
+            var ink = Enabled ? Colors.Text : Colors.Soft;
+            var graphics = args.Graphics;
+            graphics.Clear(Colors.Canvas);
+            float scale = Height / (float)LauncherActionHeight;
+            FillRound(graphics, ClientRectangle, fill, Math.Max(1, (int)Math.Round(10 * scale)),
+                Focused && ShowFocusCues ? Colors.Accent : Colors.Line);
+            var flags = TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding;
+            int iconWidth = (int)Math.Round(18 * scale), gap = (int)Math.Round(8 * scale);
+            int textWidth = TextRenderer.MeasureText(graphics, Text, Font, Size.Empty, flags).Width;
+            int left = Math.Max(2, (Width - iconWidth - gap - textWidth) / 2);
+            var state = graphics.Save();
+            graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            graphics.TranslateTransform(left, (Height - iconWidth) / 2f);
+            graphics.ScaleTransform(scale, scale);
+            using (var pen = new Pen(ink, 1.4f) { LineJoin = LineJoin.Round, StartCap = LineCap.Round, EndCap = LineCap.Round }) {
+                if (icon == "terminal") {
+                    graphics.DrawRectangle(pen, 1, 2, 16, 14);
+                    graphics.DrawLines(pen, new[] { new Point(4, 6), new Point(7, 9), new Point(4, 12) });
+                    graphics.DrawLine(pen, 9, 12, 13, 12);
+                } else {
+                    graphics.DrawPolygon(pen, new[] { new Point(1, 15), new Point(1, 4), new Point(6, 4),
+                        new Point(8, 6), new Point(16, 6), new Point(16, 8), new Point(18, 8), new Point(15, 15) });
+                    graphics.DrawLines(pen, new[] { new Point(1, 15), new Point(4, 8), new Point(16, 8) });
+                }
+            }
+            graphics.Restore(state);
+            int textStart = left + iconWidth + gap;
+            TextRenderer.DrawText(graphics, Text, Font, new Rectangle(textStart, 0, Math.Max(1, Width - textStart), Height), ink, flags);
         }
 
         protected override void OnMouseEnter(EventArgs args) { base.OnMouseEnter(args); Invalidate(); }
         protected override void OnMouseLeave(EventArgs args) { base.OnMouseLeave(args); Invalidate(); }
+        protected override void OnMouseDown(MouseEventArgs args) { base.OnMouseDown(args); Invalidate(); }
+        protected override void OnMouseUp(MouseEventArgs args) { base.OnMouseUp(args); Invalidate(); }
     }
 
     sealed class BrowserButton : Button {
@@ -141,9 +355,11 @@ partial class PanelWindow : Form {
             Dock = DockStyle.Fill;
             Margin = new Padding(1, 2, 1, 2);
             Cursor = Cursors.Hand;
-            var tip = new ToolTip();
-            tip.SetToolTip(this, label);
-            Disposed += (sender, args) => tip.Dispose();
+            if (icon != "collapse") {
+                var tip = new ToolTip();
+                tip.SetToolTip(this, label);
+                Disposed += (sender, args) => tip.Dispose();
+            }
             SetStyle(ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
         }
 
@@ -154,15 +370,20 @@ partial class PanelWindow : Form {
             bool hovered = Enabled && ClientRectangle.Contains(PointToClient(MousePosition));
             bool collapse = icon == "collapse";
             Color? border = Focused && ShowFocusCues ? Colors.Accent : collapse ? Colors.Line : (Color?)null;
+            bool pressed = collapse && hovered && Capture && (MouseButtons & MouseButtons.Left) != 0;
             if (collapse || hovered || border.HasValue)
-                FillRound(graphics, ClientRectangle, hovered ? Colors.Hover : collapse ? Colors.Subtle : Colors.Sidebar, 6, border);
+                FillRound(graphics, ClientRectangle, pressed ? Colors.Line : hovered ? Colors.Hover : collapse ? Colors.Subtle : Colors.Sidebar,
+                    collapse ? Math.Max(1, (int)Math.Round(8 * Height / 34.0)) : 6, border);
             graphics.SmoothingMode = SmoothingMode.AntiAlias;
             float centerX = Width / 2f, centerY = Height / 2f;
             using (var pen = new Pen(Enabled ? Colors.Text : Colors.Soft, 1.5f) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round }) {
                 if (collapse) {
-                    graphics.DrawRectangle(pen, centerX - 7, centerY - 5, 14, 10);
-                    graphics.DrawLine(pen, centerX + 3, centerY - 5, centerX + 3, centerY + 5);
-                    graphics.DrawLines(pen, new[] { new PointF(centerX - 3, centerY - 2), new PointF(centerX - 1, centerY), new PointF(centerX - 3, centerY + 2) });
+                    float scale = Width / 34f;
+                    pen.Width = 1.275f * scale;
+                    graphics.DrawRectangle(pen, centerX - 6.75f * scale, centerY - 5.25f * scale, 13.5f * scale, 10.5f * scale);
+                    graphics.DrawLine(pen, centerX + 2.25f * scale, centerY - 5.25f * scale, centerX + 2.25f * scale, centerY + 5.25f * scale);
+                    using (var fill = new SolidBrush(pen.Color))
+                        graphics.FillRectangle(fill, centerX + 3.75f * scale, centerY - 3.75f * scale, 1.5f * scale, 7.5f * scale);
                 } else if (icon == "reload") {
                     if (Text == "stop") graphics.DrawRectangle(pen, centerX - 4, centerY - 4, 8, 8);
                     else {
@@ -184,8 +405,8 @@ partial class PanelWindow : Form {
     static void StyleChrome(Control control, PanelPalette colors) {
         var tabs = control as PanelTabs;
         if (tabs != null) tabs.Colors = colors;
-        var launcher = control as LauncherCard;
-        if (launcher != null) launcher.Colors = colors;
+        var launcherSearch = control as LauncherSearch;
+        if (launcherSearch != null) launcherSearch.Colors = colors;
         var launcherButton = control as LauncherButton;
         if (launcherButton != null) launcherButton.Colors = colors;
         var browserButton = control as BrowserButton;
@@ -194,10 +415,8 @@ partial class PanelWindow : Form {
         if (view != null) { view.DefaultBackgroundColor = colors.Canvas; return; }
         string tone = control.Tag as string;
         control.BackColor = tone == "strip" || tabs != null ? colors.Sidebar
-            : tone == "field" || control is TextBox ? colors.Surface
-            : tone == "launcher" || tone == "launcher-hint" || tone == "launcher-field" ? colors.Subtle : colors.Canvas;
-        control.ForeColor = tone == "secondary" || tone == "launcher-hint" ? colors.Soft
-            : tone == "field" || tone == "launcher-field" ? colors.Line : colors.Text;
+            : tone == "field" || control is TextBox ? colors.Surface : colors.Canvas;
+        control.ForeColor = tone == "secondary" ? colors.Soft : tone == "field" ? colors.Line : colors.Text;
         var button = control as Button;
         if (button != null) {
             button.BackColor = tone == "primary" ? colors.Primary : colors.Sidebar;
@@ -221,6 +440,7 @@ partial class PanelWindow : Form {
         public Button Forward { get; private set; }
         public Button Reload { get; private set; }
         public Button OpenTerminal { get; private set; }
+        public Button OpenFile { get; private set; }
         public string PendingAction;
         public BrowserDiagnostics Diagnostics { get; private set; }
         public bool Loaded;
@@ -238,7 +458,7 @@ partial class PanelWindow : Form {
         public ulong NavigationId;
         public CoreWebView2 Core { get { return View == null ? null : View.CoreWebView2; } }
 
-        public void SetContent(string kind, string name) {
+        public void SetContent(string kind, string name, int dpi) {
             foreach (Control control in Controls.Cast<Control>().ToArray()) control.Dispose();
             Kind = kind;
             Text = name == null ? "新标签页" : Path.GetFileName(name);
@@ -246,7 +466,7 @@ partial class PanelWindow : Form {
             View = null;
             Address = null;
             Back = Forward = Reload = null;
-            OpenTerminal = null;
+            OpenTerminal = OpenFile = null;
             PendingAction = null;
             Diagnostics = null;
             Loaded = Busy = false;
@@ -270,7 +490,6 @@ partial class PanelWindow : Form {
                 foreach (var width in new[] { 30, 30, 30, 0 })
                     bar.ColumnStyles.Add(new ColumnStyle(width == 0 ? SizeType.Percent : SizeType.Absolute, width == 0 ? 100 : width));
                 var field = AddressField(Address, true);
-                field.Tag = "field";
                 field.Margin = new Padding(4, 2, 4, 2);
                 var controls = new Control[] { Back, Forward, Reload, field };
                 for (var index = 0; index < controls.Length; index++) bar.Controls.Add(controls[index], index, 0);
@@ -280,21 +499,34 @@ partial class PanelWindow : Form {
                 Controls.Add(layout);
             }
             if (kind == "new") {
-                Address = AddressBox("网址或本机文件路径", "输入域名或文件路径，按回车打开");
-                OpenTerminal = ButtonFor("›_  打开终端", "打开新 PowerShell 终端", true);
+                Func<int, int> scale = logical => (logical * dpi + 48) / 96;
+                Address = AddressBox("网址或本机文件路径", "输入网址或文件路径");
+                var terminal = OpenTerminal = ButtonFor("终端", "打开新 PowerShell 终端", "terminal");
+                var file = OpenFile = ButtonFor("文件", "打开文件", "file");
+                terminal.Dock = file.Dock = DockStyle.None;
                 var stage = new Panel { Dock = DockStyle.Fill, AutoScroll = true };
-                var launcher = new LauncherCard { Height = 114, Padding = new Padding(16), ColumnCount = 1, RowCount = 2, Tag = "launcher" };
+                var launcher = new TableLayoutPanel { Height = scale(LauncherSearchHeight + LauncherActionHeight + 15), ColumnCount = 1, RowCount = 2 };
                 launcher.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-                launcher.RowStyles.Add(new RowStyle(SizeType.Absolute, 40));
-                launcher.RowStyles.Add(new RowStyle(SizeType.Absolute, 42));
-                launcher.Controls.Add(AddressField(Address, true), 0, 0);
-                launcher.Controls.Add(OpenTerminal, 0, 1);
+                launcher.RowStyles.Add(new RowStyle(SizeType.Absolute, scale(LauncherSearchHeight)));
+                launcher.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+                launcher.Controls.Add(new LauncherSearch(Address, dpi) { Dock = DockStyle.Fill }, 0, 0);
+                var actions = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty };
+                actions.Controls.AddRange(new Control[] { terminal, file });
+                actions.Layout += (sender, args) => {
+                    int gap = scale(10), height = scale(LauncherActionHeight);
+                    int width = Math.Max(0, Math.Min(scale(130), (actions.ClientSize.Width - gap) / 2));
+                    int start = (actions.ClientSize.Width - width * 2 - gap) / 2;
+                    int top = (actions.ClientSize.Height - height) / 2;
+                    terminal.SetBounds(start, top, width, height);
+                    file.SetBounds(start + width + gap, top, width, height);
+                };
+                launcher.Controls.Add(actions, 0, 1);
                 stage.Controls.Add(launcher);
-                stage.AutoScrollMinSize = new Size(0, launcher.Height + 24);
+                stage.AutoScrollMinSize = new Size(0, launcher.Height + scale(24));
                 Action center = () => {
-                    int width = Math.Min(456, Math.Max(1, stage.ClientSize.Width - 24));
+                    int width = Math.Min(scale(456), Math.Max(1, stage.ClientSize.Width - scale(24)));
                     int left = Math.Max(0, (stage.ClientSize.Width - width) / 2);
-                    int top = Math.Max(12, (stage.ClientSize.Height - launcher.Height) / 2);
+                    int top = Math.Max(scale(12), (stage.ClientSize.Height - launcher.Height) / 2);
                     launcher.SetBounds(left + stage.AutoScrollPosition.X, top + stage.AutoScrollPosition.Y, width, launcher.Height);
                 };
                 stage.ClientSizeChanged += (sender, args) => center();
@@ -404,24 +636,51 @@ partial class PanelWindow : Form {
         }
     }
 
-    sealed class TabMenuRenderer : ToolStripRenderer {
+    const int MenuCornerRadius = 11;
+
+    sealed class TrayContextMenu : ContextMenuStrip {
+        public TrayContextMenu() {
+            ShowImageMargin = false;
+            ShowCheckMargin = false;
+            DropShadowEnabled = false;
+            Padding = new Padding(5);
+        }
+
+        protected override void OnSizeChanged(EventArgs args) {
+            base.OnSizeChanged(args);
+            if (ClientSize.Width < 2 || ClientSize.Height < 2) return;
+            using (var path = RoundedPath(new Rectangle(0, 0, ClientSize.Width + 1, ClientSize.Height + 1), MenuCornerRadius))
+                Region = new Region(path);
+        }
+    }
+
+    sealed class WorkbenchMenuRenderer : ToolStripRenderer {
         readonly PanelPalette colors;
 
-        public TabMenuRenderer(PanelPalette colors) { this.colors = colors; }
+        public WorkbenchMenuRenderer(PanelPalette colors) { this.colors = colors; }
 
         protected override void OnRenderToolStripBackground(ToolStripRenderEventArgs args) {
             args.Graphics.Clear(colors.Surface);
-            FillRound(args.Graphics, args.ToolStrip.ClientRectangle, colors.Surface, 11, colors.Line);
+            FillRound(args.Graphics, args.ToolStrip.ClientRectangle, colors.Surface, MenuCornerRadius, colors.Line);
         }
 
         protected override void OnRenderMenuItemBackground(ToolStripItemRenderEventArgs args) {
-            if (args.Item.Selected) FillRound(args.Graphics, new Rectangle(Point.Empty, args.Item.Size), colors.Hover, 8);
+            if (!args.Item.Selected && !args.Item.Pressed) return;
+            var bounds = new Rectangle(Point.Empty, args.Item.Size);
+            if (args.ToolStrip is TrayContextMenu) bounds.Inflate(-5, -2);
+            FillRound(args.Graphics, bounds, colors.Hover, 8);
+        }
+
+        protected override void OnRenderSeparator(ToolStripSeparatorRenderEventArgs args) {
+            using (var pen = new Pen(colors.Line))
+                args.Graphics.DrawLine(pen, 8, args.Item.Height / 2, args.Item.Width - 8, args.Item.Height / 2);
         }
 
         protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs args) {
             var item = (ToolStripMenuItem)args.Item;
             var flags = TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine | TextFormatFlags.VerticalCenter;
-            var label = new Rectangle(10, 0, Math.Max(0, item.Width - 40), item.Height);
+            int inset = args.ToolStrip is TrayContextMenu ? 15 : 10;
+            var label = new Rectangle(inset, 0, Math.Max(0, item.Width - inset - (item.Checked ? 30 : inset)), item.Height);
             TextRenderer.DrawText(args.Graphics, item.Text, item.Font, label, colors.Text, flags | TextFormatFlags.EndEllipsis);
             if (!item.Checked) return;
             int centerX = item.Width - 17, centerY = item.Height / 2;
@@ -438,7 +697,7 @@ partial class PanelWindow : Form {
         Point hover = new Point(-1, -1);
         Rectangle addBounds, overflowBounds;
         Page selected;
-        public readonly Button Collapse = new BrowserButton("collapse", "收起右侧面板") { Dock = DockStyle.None };
+        public readonly Button Collapse = new BrowserButton("collapse", "收起右栏") { Dock = DockStyle.None };
         public PanelPalette Colors = new PanelPalette(false);
         public event Action AddRequested;
         public event Action<Page> CloseRequested;
@@ -457,12 +716,12 @@ partial class PanelWindow : Form {
             }
         }
 
-        public PanelTabs() {
+        public PanelTabs(int stripHeight) {
             Dock = DockStyle.Fill;
             TabStop = true;
             AccessibleName = "右栏标签页";
             Controls.Add(Collapse);
-            UpdateStripHeight();
+            SetStripHeight(stripHeight);
             SetStyle(ControlStyles.Selectable | ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint |
                 ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
             overflow.Opened += (sender, args) => Invalidate();
@@ -475,14 +734,17 @@ partial class PanelWindow : Form {
         }
 
         int ScaleStrip(int value) { return Math.Max(1, (int)Math.Round(value * (double)Font.Height / 15)); }
-        void UpdateStripHeight() { Padding = new Padding(0, Math.Max(34, Font.Height + 18), 0, 0); }
-        protected override void OnFontChanged(EventArgs args) { base.OnFontChanged(args); UpdateStripHeight(); }
+        public void SetStripHeight(int height) {
+            if (Padding.Top != height) Padding = new Padding(0, height, 0, 0);
+        }
+
+        int CollapseSize { get { return Math.Max(1, (int)Math.Round(Padding.Top * 34.0 / WorkspaceHeaderHeight)); } }
 
         protected override void OnLayout(LayoutEventArgs args) {
             base.OnLayout(args);
             if (Collapse == null) return;
-            int inset = ScaleStrip(4), buttonWidth = ScaleStrip(34);
-            var bounds = new Rectangle(Math.Max(0, ClientSize.Width - inset - buttonWidth), inset, buttonWidth, Padding.Top - 2 * inset - 1);
+            int inset = ScaleStrip(4), size = CollapseSize;
+            var bounds = new Rectangle(Math.Max(0, ClientSize.Width - inset - size), (Padding.Top - size) / 2, size, size);
             if (Collapse.Bounds != bounds) Collapse.Bounds = bounds;
         }
 
@@ -504,7 +766,7 @@ partial class PanelWindow : Form {
 
         List<KeyValuePair<Page, Rectangle>> LayoutTabs() {
             int inset = ScaleStrip(4), buttonWidth = ScaleStrip(28), gap = ScaleStrip(2), minimum = ScaleStrip(70);
-            int room = Math.Max(0, ClientSize.Width - inset * 2 - ScaleStrip(34) - buttonWidth - gap * 2);
+            int room = Math.Max(0, ClientSize.Width - inset * 2 - CollapseSize - buttonWidth - gap * 2);
             bool crowded = PageCount > 0 && room < PageCount * minimum;
             if (crowded) room = Math.Max(0, room - buttonWidth - gap);
             int count = crowded ? Math.Min(PageCount, Math.Max(1, room / minimum)) : PageCount;
@@ -583,7 +845,7 @@ partial class PanelWindow : Form {
                 overflow.Items.RemoveAt(0);
                 previous.Dispose();
             }
-            overflow.Renderer = new TabMenuRenderer(Colors);
+            overflow.Renderer = new WorkbenchMenuRenderer(Colors);
             overflow.Font = Font;
             int width = Math.Max(ScaleStrip(128), Math.Min(ScaleStrip(280), Width - ScaleStrip(16)));
             foreach (var page in pages) {
@@ -631,24 +893,47 @@ partial class PanelWindow : Form {
         }
     }
 
+    sealed class RightPaneFrame : Panel {
+        public readonly Panel Content = new Panel { Dock = DockStyle.Fill };
+
+        public RightPaneFrame() {
+            Dock = DockStyle.Fill;
+            Padding = new Padding(1);
+            Controls.Add(Content);
+        }
+
+        public void ApplyColors(PanelPalette palette) {
+            BackColor = palette.Line;
+            Content.BackColor = palette.Canvas;
+        }
+
+        protected override void OnPaintBackground(PaintEventArgs args) {
+            base.OnPaintBackground(args);
+            if (Padding.Right <= 1) return;
+            using (var brush = new SolidBrush(Content.BackColor))
+                args.Graphics.FillRectangle(brush, Content.Right, Content.Top, Padding.Right - 1, Content.Height);
+        }
+    }
+
     class Pane : Panel {
         public readonly string Id;
-        public readonly PanelTabs Tabs = new PanelTabs();
+        public readonly PanelTabs Tabs;
         public Page LastWeb;
         public bool Expanded;
         public bool ManuallyCollapsed;
         public Page Active { get { return Tabs.SelectedTab as Page; } }
 
-        public Pane(string id) {
+        public Pane(string id, int stripHeight) {
             Id = id;
             Dock = DockStyle.Fill;
             Font = ChromeFont;
+            Tabs = new PanelTabs(stripHeight);
             Controls.Add(Tabs);
         }
     }
 
-    static Button ButtonFor(string text, string label, bool rounded = false) {
-        var button = rounded ? new LauncherButton() : new Button();
+    static Button ButtonFor(string text, string label, string icon = null) {
+        var button = icon == null ? new Button() : new LauncherButton(icon);
         button.Text = text;
         button.Dock = DockStyle.Fill;
         button.AccessibleName = label;
@@ -699,17 +984,22 @@ partial class PanelWindow : Form {
     Pane GetPane(string id) {
         Pane pane;
         if (panes.TryGetValue(id, out pane)) return pane;
-        pane = new Pane(id) { Visible = false };
+        pane = new Pane(id, ChromeSize(WorkspaceHeaderHeight)) { Visible = false };
         StyleChrome(pane, palette);
         panes.Add(id, pane);
-        split.Panel2.Controls.Add(pane);
+        rightFrame.Content.Controls.Add(pane);
         pane.Tabs.SelectedIndexChanged += (sender, args) => UpdateSelection(pane);
         pane.Tabs.AddRequested += () => UserAction(() => { if (!pane.IsDisposed) NewBlank(pane); return Task.FromResult(true); }, true);
         pane.Tabs.CloseRequested += page => UserAction(() => {
+            if (pane.IsDisposed || page.IsDisposed || !pane.Tabs.TabPages.Contains(page)) return Task.FromResult(true);
+            bool lastTab = pane.Tabs.PageCount == 1;
+            if (lastTab && pane.ContainsFocus) split.Panel1.Focus();
+            else if (page.ContainsFocus) pane.Tabs.Focus();
             CloseTab(pane, page);
             if (!pane.IsDisposed && pane.Expanded && pane.Tabs.PageCount == 0) SetExpanded(pane, false, true);
             return Task.FromResult(true);
         }, true);
+        AttachPaneHint(pane.Tabs.Collapse);
         pane.Tabs.Collapse.Click += (sender, args) => SetExpanded(pane, false, true);
         UpdateSelection(pane);
         return pane;
@@ -737,7 +1027,7 @@ partial class PanelWindow : Form {
     }
 
     void ConfigureTab(Pane pane, Page page, string kind, string name) {
-        page.SetContent(kind, name);
+        page.SetContent(kind, name, WindowDpi());
         StyleChrome(page, palette);
         if (kind == "web") {
             page.Back.Click += (sender, args) => { if (!page.Busy && page.Core != null && page.Core.CanGoBack) page.Core.GoBack(); };
@@ -765,14 +1055,19 @@ partial class PanelWindow : Form {
                     string url = fallbackUrl ?? AddressUrl(input);
                     await OpenWebInBlank(pane, page, url, false);
                 } else {
-                    SetBlankPending(page, "file");
-                    Reply(new { user_file = true, sid = pane.Id, tab_id = page.Id, path = input, workspace = draftWorkspace,
-                        fallback_url = fallbackUrl });
+                    OpenFileInBlank(pane, page, input, fallbackUrl);
                 }
             }, true));
             page.OpenTerminal.Click += (sender, args) => UserAction(() => {
                 SetBlankPending(page, "terminal");
                 Reply(new { user_terminal = true, sid = pane.Id, tab_id = page.Id, workspace = draftWorkspace });
+                return Task.FromResult(true);
+            });
+            page.OpenFile.Click += (sender, args) => UserAction(() => {
+                if (page.IsDisposed || page.Kind != "new" || page.PendingAction != null) return Task.FromResult(false);
+                using (var picker = new OpenFileDialog { Title = "打开文件", CheckFileExists = true, RestoreDirectory = true }) {
+                    if (picker.ShowDialog(this) == DialogResult.OK) OpenFileInBlank(pane, page, picker.FileName);
+                }
                 return Task.FromResult(true);
             });
         }
@@ -796,7 +1091,13 @@ partial class PanelWindow : Form {
     static void SetBlankPending(Page page, string action) {
         page.PendingAction = action;
         page.Address.ReadOnly = action != null;
-        page.OpenTerminal.Enabled = action == null;
+        page.OpenTerminal.Enabled = page.OpenFile.Enabled = action == null;
+    }
+
+    void OpenFileInBlank(Pane pane, Page page, string path, string fallbackUrl = null) {
+        SetBlankPending(page, "file");
+        Reply(new { user_file = true, sid = pane.Id, tab_id = page.Id, path = path, workspace = draftWorkspace,
+            fallback_url = fallbackUrl });
     }
 
     async Task OpenWebInBlank(Pane pane, Page page, string url, bool waitForNavigation) {
@@ -846,18 +1147,30 @@ partial class PanelWindow : Form {
         if (pane.Id == selected) RefreshPane();
     }
 
-    void RefreshPane() {
+    void RefreshPane(bool notify = true) {
+        if (arrangingRightPane) return;
         Pane pane;
         panes.TryGetValue(selected, out pane);
         bool expanded = workbench && pane != null && pane.Expanded;
-        foreach (var item in panes.Values) item.Visible = expanded && item == pane;
-        if (!expanded && !split.Panel2Collapsed) panelWidth = split.Panel2.Width;
-        if (split.Panel2Collapsed == expanded) {
-            split.Panel2Collapsed = !expanded;
-            if (expanded) split.SplitterDistance = Math.Max(split.Panel1MinSize, split.Width - Math.Min(panelWidth, split.Width - split.Panel1MinSize - split.SplitterWidth) - split.SplitterWidth);
+        bool stateChanged = split.Panel2Collapsed == expanded;
+        arrangingRightPane = true;
+        try {
+            int leftMinimum = ChromeSize(ConversationSideMinimum), rightMinimum = ChromeSize(RightPaneMinimum);
+            int expandedMinimum = leftMinimum + rightMinimum + split.SplitterWidth;
+            int minimumWidth = expanded ? Math.Max(WindowMinimumWidth, expandedMinimum) : WindowMinimumWidth;
+            if (MinimumSize.Width != minimumWidth) MinimumSize = new Size(minimumWidth, MinimumSize.Height);
+            split.Panel1MinSize = leftMinimum;
+            split.Panel2MinSize = rightMinimum;
+            int distance = split.ClientSize.Width - split.SplitterWidth - ChromeSize(panelWidth);
+            split.LayoutPanels(expanded, distance);
+            if (resizeSurface != null) UpdateRightResizeGutter();
+            if (notify || stateChanged)
+                foreach (var item in panes.Values) item.Visible = expanded && item == pane;
+        } finally {
+            arrangingRightPane = false;
         }
-        if (expanded) pane.BringToFront();
-        if (chat.CoreWebView2 != null) chat.CoreWebView2.PostWebMessageAsJson(Json.Serialize(new { type = "panel-visibility", expanded = expanded }));
+        if ((notify || stateChanged) && chat.CoreWebView2 != null)
+            chat.CoreWebView2.PostWebMessageAsJson(Json.Serialize(new { type = "panel-visibility", expanded = expanded }));
     }
 
     async Task<CoreWebView2> InitView(Pane pane, Page page) {
@@ -1196,6 +1509,10 @@ partial class PanelWindow : Form {
         try { message = Json.Deserialize<Dictionary<string, object>>(line); }
         catch (Exception) { return; }
         if (message == null) return;
+        if (Get(message, "op") == "task-completed") {
+            NotifyCompletion();
+            return;
+        }
         await operations.WaitAsync();
         try { Reply(new { id = Get(message, "id"), value = await Run(message) }); }
         catch (Exception error) { Reply(new { id = Get(message, "id"), error = error.Message }); }
@@ -1224,10 +1541,12 @@ partial class PanelWindow : Form {
         }
         if (message == "panel:theme:light" || message == "panel:theme:dark") {
             palette = new PanelPalette(message == "panel:theme:dark");
-            split.BackColor = palette.Line;
-            split.Panel2.BackColor = palette.Canvas;
+            split.BackColor = palette.Canvas;
+            split.Invalidate();
+            rightFrame.ApplyColors(palette);
             foreach (var pane in panes.Values) StyleChrome(pane, palette);
             ApplyWindowChromeColors();
+            ApplyTrayMenuColors();
             return;
         }
         const string workspacePrefix = "panel:workspace:";
@@ -1245,28 +1564,125 @@ partial class PanelWindow : Form {
         if (message == "panel:settings") workbench = false;
         else if (message == "" || IsSession(message)) { selected = message; workbench = true; }
         else return;
+        SyncSidebarChrome();
         RefreshPane();
+    }
+
+    void InitializeTray() {
+        trayMenu.Font = ChromeFont;
+        trayMenu.Items.Add(new ToolStripMenuItem("打开工作台", null, (sender, args) => RestoreFromTray()) { Padding = new Padding(0, 7, 0, 7) });
+        trayMenu.Items.Add(new ToolStripSeparator());
+        trayMenu.Items.Add(new ToolStripMenuItem("退出", null, (sender, args) => ExitFromTray()) { Padding = new Padding(0, 7, 0, 7) });
+        ApplyTrayMenuColors();
+        trayIcon.Icon = smallWorkbenchIcon;
+        trayIcon.Text = Text;
+        trayIcon.ContextMenuStrip = trayMenu;
+        trayIcon.DoubleClick += (sender, args) => RestoreFromTray();
+        trayIcon.Visible = true;
+    }
+
+    void ApplyTrayMenuColors() {
+        trayMenu.BackColor = palette.Surface;
+        trayMenu.ForeColor = palette.Text;
+        trayMenu.Renderer = new WorkbenchMenuRenderer(palette);
+    }
+
+    void NotifyCompletion() {
+        if (exiting) return;
+        try { completionNotification.Show(); }
+        catch (Exception error) { Console.Error.WriteLine("完成通知发送失败：" + error.Message); }
+    }
+
+    void RestoreFromTray() {
+        if (exiting) return;
+        Show();
+        if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
+        Activate();
+    }
+
+    System.Windows.Forms.Timer ListenForActivation(EventWaitHandle activation) {
+        var listener = new System.Windows.Forms.Timer { Interval = 150 };
+        listener.Tick += (sender, args) => {
+            if (activation.WaitOne(0)) RestoreFromTray();
+        };
+        listener.Start();
+        return listener;
+    }
+
+    void ExitWindow() {
+        if (exiting) return;
+        exiting = true;
+        Close();
+    }
+
+    void ExitFromTray() {
+        if (exiting) return;
+        if (exitSignal != null) exitSignal.Set();
+        exiting = true;
+        trayIcon.Visible = false;
+        Hide();
+        try { Reply(new { exit_requested = true }); }
+        catch (IOException) { }
+        finally { Close(); }
+    }
+
+    protected override void OnFormClosing(FormClosingEventArgs args) {
+        base.OnFormClosing(args);
+        if (!exiting && args.CloseReason == CloseReason.UserClosing) {
+            args.Cancel = true;
+            Hide();
+        }
+    }
+
+    protected override void Dispose(bool disposing) {
+        if (disposing) {
+            trayIcon.Visible = false;
+            trayIcon.Dispose();
+            trayMenu.Dispose();
+            completionNotification.Dispose();
+        }
+        base.Dispose(disposing);
+        if (disposing) {
+            smallWorkbenchIcon.Dispose();
+            workbenchIcon.Dispose();
+        }
     }
 
     PanelWindow(string url) {
         entry = url;
         Text = "Tri-Agent Workbench";
+        using (var iconStream = typeof(PanelWindow).Assembly.GetManifestResourceStream("workbench.ico"))
+            workbenchIcon = new Icon(iconStream, SystemInformation.IconSize);
+        smallWorkbenchIcon = new Icon(workbenchIcon, SystemInformation.SmallIconSize);
+        Icon = workbenchIcon;
         AutoScaleDimensions = new SizeF(96F, 96F);
         AutoScaleMode = AutoScaleMode.Dpi;
         Width = 1460;
         Height = 900;
-        MinimumSize = new Size(800, 500);
+        MinimumSize = new Size(WindowMinimumWidth, 500);
         StartPosition = FormStartPosition.CenterScreen;
-        split.FixedPanel = FixedPanel.Panel2;
-        split.BackColor = palette.Line;
-        split.Panel2.BackColor = palette.Canvas;
+        split.BackColor = palette.Canvas;
+        split.Paint += (sender, args) => {
+            if (split.Panel2Collapsed) return;
+            var divider = split.SplitterRectangle;
+            using (var line = new Pen(palette.Line)) {
+                args.Graphics.DrawLine(line, divider.Left, divider.Top, divider.Right - 1, divider.Top);
+                int headerBottom = divider.Top + rightFrame.Padding.Top + ChromeSize(WorkspaceHeaderHeight) - 1;
+                args.Graphics.DrawLine(line, divider.Left, headerBottom, divider.Right - 1, headerBottom);
+                args.Graphics.DrawLine(line, divider.Left, divider.Bottom - 1, divider.Right - 1, divider.Bottom - 1);
+            }
+        };
+        rightFrame.ApplyColors(palette);
         Controls.Add(split);
         split.Panel1.Controls.Add(chat);
-        split.SplitterDistance = 790;
-        split.Panel1MinSize = 350;
-        split.Panel2MinSize = 330;
-        split.Panel2Collapsed = true;
+        split.Panel2.Controls.Add(rightFrame);
+        split.SizeChanged += (sender, args) => RefreshPane(false);
+        split.SplitterMoved += (sender, args) => {
+            panelWidth = (int)Math.Round(split.Panel2.Width * 96.0 / WindowDpi());
+        };
+        RefreshPane(false);
         InitializeWindowChrome();
+        InitializeTray();
         Shown += async (sender, args) => {
             try {
                 var env = await CoreWebView2Environment.CreateAsync(null, Path.Combine(profile, "workbench"));
@@ -1297,24 +1713,45 @@ partial class PanelWindow : Form {
                 core.Navigate(entry);
                 Reply(new { ready = true });
                 var reader = new Thread(() => {
-                    string line;
-                    while ((line = Console.ReadLine()) != null) {
-                        string copy = line;
-                        BeginInvoke(new Action(() => Command(copy)));
-                    }
-                    BeginInvoke(new Action(Close));
+                    try {
+                        string line;
+                        while ((line = Console.ReadLine()) != null) {
+                            string copy = line;
+                            BeginInvoke(new Action(() => Command(copy)));
+                        }
+                        BeginInvoke(new Action(ExitWindow));
+                    } catch (InvalidOperationException) { }
                 });
                 reader.IsBackground = true;
                 reader.Start();
-            } catch (Exception error) { Console.Error.WriteLine(error.Message); Close(); }
+            } catch (Exception error) { Console.Error.WriteLine(error.Message); ExitWindow(); }
         };
     }
 
     [STAThread]
-    static void Main() {
+    static void Main(string[] args) {
+        if (args.Length == 4 && args[0] == "--exit-watchdog") {
+            ExitWatchdog.Run(Int32.Parse(args[1]), Int32.Parse(args[2]), args[3]);
+            return;
+        }
+        CompletionNotification.SetAppIdentity();
         Application.EnableVisualStyles();
         Console.OutputEncoding = new System.Text.UTF8Encoding(false);
         var init = Json.Deserialize<Dictionary<string, object>>(Console.ReadLine());
-        Application.Run(new PanelWindow(Get(init, "url")));
+        string exitEvent = Get(init, "exit_event");
+        using (var shutdown = String.IsNullOrEmpty(exitEvent) ? null : EventWaitHandle.OpenExisting(exitEvent))
+        using (var window = new PanelWindow(Get(init, "url"))) {
+            window.exitSignal = shutdown;
+            EventWaitHandle activation;
+            string activationEvent = Get(init, "activation_event");
+            if (String.IsNullOrEmpty(activationEvent) || !EventWaitHandle.TryOpenExisting(activationEvent, out activation)) {
+                Application.Run(window);
+                return;
+            }
+            using (activation)
+            using (window.ListenForActivation(activation)) {
+                Application.Run(window);
+            }
+        }
     }
 }

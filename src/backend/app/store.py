@@ -18,6 +18,8 @@ DEFAULT_ORCHESTRATION_LIMITS = {
     'max_dispatches': 32,
     'max_discussion_rounds': 3,
 }
+HISTORY_EVENT_LIMIT = 200
+HISTORY_PAYLOAD_LIMIT = 512 * 1024
 
 
 def _now():
@@ -45,6 +47,7 @@ class WorkbenchStore:
                     slot TEXT NOT NULL, kind TEXT NOT NULL, payload_json TEXT NOT NULL,
                     created_at TEXT NOT NULL);
                 CREATE INDEX IF NOT EXISTS timeline_session ON timeline_events(session_id, seq);
+                CREATE INDEX IF NOT EXISTS timeline_user_turn ON timeline_events(session_id, seq) WHERE kind = 'user_message' AND slot = 'User';
                 CREATE INDEX IF NOT EXISTS timeline_usage_time ON timeline_events(REPLACE(created_at, '+00:00', '')) WHERE kind = 'usage';
                 CREATE TABLE IF NOT EXISTS provider_usage (
                     session_id TEXT NOT NULL, provider_id TEXT NOT NULL, harness_id TEXT NOT NULL,
@@ -281,7 +284,7 @@ class WorkbenchStore:
 
     def archived_sessions(self):
         with self.lock:
-            rows = self.db.execute('''SELECT id, workspace, task, topology, level, state, created_at, archived_at
+            rows = self.db.execute('''SELECT id, workspace, task, topology, level, state, created_at, updated_at, archived_at
                 FROM sessions WHERE archived_at IS NOT NULL ORDER BY archived_at DESC, id''').fetchall()
         return [dict(row) for row in rows]
 
@@ -351,6 +354,40 @@ class WorkbenchStore:
             rows = self.db.execute(
                 'SELECT seq, slot, kind, payload_json, created_at FROM timeline_events WHERE session_id = ? ORDER BY seq',
                 (session_id,)).fetchall()
+        return self._timeline_events(rows)
+
+    def history_page(self, session_id, before=None, rounds=5):
+        upper_bound = '' if before is None else ' AND seq < ?'
+        args = (session_id,) if before is None else (session_id, before)
+        with self.lock:
+            sizes = self.db.execute('SELECT seq, length(CAST(payload_json AS BLOB)) AS size'
+                f' FROM timeline_events WHERE session_id = ?{upper_bound} ORDER BY seq DESC LIMIT ?',
+                (*args, HISTORY_EVENT_LIMIT + 1))
+            payload_size = 0
+            overflow_seq = None
+            try:
+                for count, entry in enumerate(sizes, 1):
+                    payload_size += entry['size']
+                    if count > HISTORY_EVENT_LIMIT or payload_size > HISTORY_PAYLOAD_LIMIT:
+                        overflow_seq = entry['seq']
+                        break
+            finally:
+                sizes.close()
+            cursor = None
+            if overflow_seq is not None:
+                boundaries = self.db.execute(
+                    "SELECT seq FROM timeline_events WHERE session_id = ? AND kind = 'user_message' AND slot = 'User'"
+                    f'{upper_bound} ORDER BY seq DESC LIMIT ?', (*args, rounds)).fetchall()
+                if boundaries:
+                    cursor = next((entry['seq'] for entry in reversed(boundaries) if entry['seq'] > overflow_seq), boundaries[0]['seq'])
+            lower_bound = '' if cursor is None else ' AND seq >= ?'
+            rows = self.db.execute(
+                'SELECT seq, slot, kind, payload_json, created_at FROM timeline_events WHERE session_id = ?'
+                f'{upper_bound}{lower_bound} ORDER BY seq', args if cursor is None else (*args, cursor)).fetchall()
+        return {'events': self._timeline_events(rows), 'history_before': cursor}
+
+    @staticmethod
+    def _timeline_events(rows):
         return [{'seq': row['seq'], 'slot': row['slot'], 'kind': row['kind'],
                  'payload': json.loads(row['payload_json']), 'created_at': row['created_at']} for row in rows]
 

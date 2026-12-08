@@ -9,7 +9,6 @@ import os
 import re
 import shutil
 import subprocess
-import sys
 import threading
 import tempfile
 import uuid
@@ -21,6 +20,7 @@ from .browser_session import NAVIGATE, READ, TOOLS, origin
 from .browser_fetch import fetch_public
 from .panel_tasks import ProjectTasks
 from .panel_preview import PreviewService
+from .panel_host import build as build_panel_host
 
 PREVIEW = 'workbench_file_preview'
 LIST = 'workbench_browser_tabs'
@@ -303,15 +303,35 @@ def _preview_file(path, name):
 
 
 class PanelBridge:
-    def __init__(self, url, workspace_for_file):
-        self.proc = subprocess.Popen([sys.executable, '-m', 'backend.app.panel_host'], cwd=Path(__file__).resolve().parents[2],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+    def __init__(self, url, workspace_for_file, *, activation_event=None):
+        host = str(build_panel_host())
+        no_window = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+        self.proc = subprocess.Popen([host], cwd=Path(__file__).resolve().parents[2],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, creationflags=no_window)
         self.lock = threading.Lock()
         self.pending = {}
         self.ready = False
         self.workspace_for_file = workspace_for_file
-        threading.Thread(target=self._read, daemon=True).start()
-        self._write({'op':'init','url':url})
+        self.exit_requested = threading.Event()
+        self.watchdog = None
+        try:
+            exit_event = None
+            if activation_event:
+                exit_event = f'Local\\TriAgentWorkbench.Exit.{uuid.uuid4().hex}'
+                self.watchdog = subprocess.Popen([host, '--exit-watchdog', str(os.getpid()),
+                    str(self.proc.pid), exit_event], stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE, creationflags=no_window)
+                with self.watchdog.stdout as signal:
+                    if signal.readline().strip() != b'ready':
+                        raise RuntimeError('桌面退出监控未就绪。')
+            threading.Thread(target=self._read, daemon=True).start()
+            self._write({'op':'init','url':url,'activation_event':activation_event,'exit_event':exit_event})
+        except BaseException:
+            self.proc.terminate()
+            self.proc.wait()
+            if self.watchdog:
+                self.watchdog.wait()
+            raise
 
     def _write(self, message):
         self.proc.stdin.write(json.dumps(message,ensure_ascii=True).encode() + b'\n')
@@ -323,6 +343,10 @@ class PanelBridge:
                 reply = json.loads(line)
                 if reply.get('ready'):
                     self.ready = True
+                    continue
+                if reply.get('exit_requested') is True:
+                    self.ready = False
+                    self.exit_requested.set()
                     continue
                 if reply.get('user_file') is True:
                     threading.Thread(target=self._open_user_file, args=(reply,), daemon=True).start()
@@ -404,6 +428,14 @@ class PanelBridge:
         finally:
             with self.lock:
                 self.pending.pop(ident, None)
+
+    def notify_task_completed(self):
+        with self.lock:
+            if self.ready and not self.proc.stdin.closed:
+                try:
+                    self._write({'op': 'task-completed'})
+                except OSError:
+                    pass
 
     def stop(self):
         with self.lock:

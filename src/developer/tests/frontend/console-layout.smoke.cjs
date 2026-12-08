@@ -300,9 +300,227 @@ async function checkStopMenu(browser, solo = false) {
   } finally { await page.close(); }
 }
 
+async function checkDesktopConversation(browser) {
+  const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+  try {
+    await page.addInitScript(() => {
+      window.chrome.webview = {
+        postMessage() {},
+        addEventListener: (...args) => window.addEventListener(...args),
+        removeEventListener: (...args) => window.removeEventListener(...args),
+      };
+    });
+    await page.route('**/*', route => {
+      const { pathname } = new URL(route.request().url());
+      if (pathname === `/api/sessions/${session.id}`) return route.fulfill({ json: { ...session, active: false, events: [], pending: [], usage: [], attachments: [] } });
+      if (pathname.startsWith('/api/')) return route.fulfill({ json: fixtures[pathname] ?? { logged_in: false } });
+      return route.fulfill({ path: path.join(__dirname, '../../../frontend/dist', pathname === '/' ? 'index.html' : pathname) });
+    });
+    for (const width of [1280, 390]) for (const colorScheme of ['light', 'dark']) {
+      await page.setViewportSize({ width, height: 800 });
+      await page.emulateMedia({ colorScheme });
+      await page.goto('http://workbench.test/?token=layout-test');
+      await page.locator('.desktop-workbench > .new-view').waitFor();
+      const shell = page.locator('.desktop-workbench');
+      const conversation = shell.locator('> .main-panel');
+      const header = conversation.locator('> .topbar');
+      assert.equal((await header.boundingBox()).height, 48);
+      assert.equal(await conversation.evaluate(node => getComputedStyle(node).borderRadius), '14px 0px 0px 14px');
+      assert.ok(await shell.evaluate(node => getComputedStyle(node).backgroundColor === getComputedStyle(node.querySelector('.sidebar')).backgroundColor));
+      const sidebar = page.getByRole('complementary', { name: '历史会话' });
+      assert.equal((await sidebar.boundingBox()).width, width === 390 ? 144 : 252);
+      assert.equal(await page.getByRole('button', { name: /历史会话栏/ }).count(), 0);
+      const brandIcon = sidebar.locator('.brand-app-icon');
+      assert.equal(await brandIcon.getAttribute('src'), '/workbench-icon.svg');
+      await page.waitForFunction(() => document.querySelector('.brand-app-icon')?.naturalWidth > 0);
+      const firstSession = sidebar.locator('.session-item').first();
+      await firstSession.waitFor();
+      await sidebar.getByRole('button', { name: /新建任务/ }).focus();
+      await page.keyboard.press('Tab');
+      assert.ok(await firstSession.evaluate(button => {
+        const style = getComputedStyle(button);
+        return document.activeElement === button && button.matches(':focus-visible') &&
+          style.outlineStyle === 'solid' && parseFloat(style.outlineWidth) + parseFloat(style.outlineOffset) <= 0;
+      }), 'The keyboard focus ring must stay inside the first history item, away from scroll clipping');
+      await page.locator('.session-item').getByText(session.task).click();
+      await page.locator('.desktop-workbench > .thread-view').waitFor();
+      assert.equal(await conversation.evaluate(node => getComputedStyle(node).borderRadius), '14px 0px 0px 14px');
+      assert.equal(await conversation.evaluate(node => node.getBoundingClientRect().bottom), 800);
+      assert.equal((await sidebar.boundingBox()).width, width === 390 ? 144 : 252);
+      for (const expanded of [true, false]) {
+        await page.evaluate(expanded => window.dispatchEvent(new MessageEvent('message', { data: { type: 'panel-visibility', expanded } })), expanded);
+        await page.waitForFunction(expanded => document.querySelector('.desktop-workbench').classList.contains('right-pane-expanded') === expanded, expanded);
+        assert.equal(await header.getByRole('button', { name: /右栏/ }).count(), expanded ? 0 : 1);
+        assert.equal(await header.getByRole('button', { name: '收起右栏' }).count(), 0);
+        assert.equal((await header.boundingBox()).height, 48);
+        assert.deepEqual(await conversation.evaluate(node => {
+          const style = getComputedStyle(node);
+          const { right, bottom } = node.getBoundingClientRect();
+          return [right, bottom, style.borderRadius, style.borderRightWidth];
+        }), [width, 800, '14px 0px 0px 14px', expanded ? '0px' : '1px']);
+      }
+    }
+    await page.setViewportSize({ width: 1280, height: 800 });
+    const sidebar = page.getByRole('complementary', { name: '历史会话' });
+    const handle = page.getByRole('separator', { name: '调整历史会话栏宽度' });
+    await page.waitForFunction(() => document.querySelector('.sidebar').offsetWidth === 252);
+    const dragSidebar = async delta => {
+      const bounds = await handle.boundingBox();
+      const startX = bounds.x + bounds.width / 2;
+      const startY = bounds.y + bounds.height / 2;
+      await page.mouse.move(startX, startY);
+      await page.mouse.down();
+      await page.mouse.move(startX + delta, startY, { steps: 4 });
+      await page.mouse.up();
+    };
+    await dragSidebar(-160);
+    const manualMinimum = (await sidebar.boundingBox()).width;
+    assert.equal(manualMinimum, 144);
+    await dragSidebar(184);
+    assert.equal((await sidebar.boundingBox()).width, 328);
+    await handle.press('ArrowLeft');
+    assert.equal((await sidebar.boundingBox()).width, 312);
+    await page.setViewportSize({ width: 800, height: 800 });
+    await page.waitForFunction(width => document.querySelector('.sidebar').offsetWidth === width, manualMinimum);
+    const rightToggle = page.getByRole('button', { name: '打开右栏' });
+    assert.ok(await rightToggle.isEnabled());
+    await rightToggle.hover();
+    const paneHint = page.locator('.pane-toggle-hint');
+    await page.waitForFunction(() => {
+      const hint = document.querySelector('.pane-toggle-hint');
+      return hint && getComputedStyle(hint).opacity === '1';
+    });
+    assert.equal(await paneHint.textContent(), '打开右栏');
+    assert.equal(await rightToggle.getAttribute('title'), null);
+    assert.equal(await paneHint.evaluate(node => getComputedStyle(node).borderRadius), '8px');
+    const rightToggleHover = await rightToggle.evaluate(node => ({
+      button: getComputedStyle(node).backgroundColor,
+      inset: getComputedStyle(node, '::before').content,
+    }));
+    assert.notEqual(rightToggleHover.button, 'rgba(0, 0, 0, 0)');
+    assert.equal(rightToggleHover.inset, 'none');
+    await page.mouse.down();
+    const rightTogglePressed = await rightToggle.evaluate(node => ({
+      button: getComputedStyle(node).backgroundColor,
+      inset: getComputedStyle(node, '::before').content,
+    }));
+    assert.notEqual(rightTogglePressed.button, 'rgba(0, 0, 0, 0)');
+    assert.notEqual(rightTogglePressed.button, rightToggleHover.button);
+    assert.equal(rightTogglePressed.inset, 'none');
+    await page.mouse.up();
+    assert.equal(await rightToggle.evaluate(node => getComputedStyle(node).backgroundColor), rightToggleHover.button);
+    await page.mouse.move(0, 0);
+    await paneHint.waitFor({ state: 'detached' });
+    const setNativeSidebar = expanded => page.evaluate(expanded => window.dispatchEvent(new MessageEvent('message', { data: { type: 'sidebar-visibility', expanded } })), expanded);
+    await setNativeSidebar(false);
+    await sidebar.waitFor({ state: 'hidden' });
+    const bottomLeftRadius = () => page.locator('.desktop-workbench > .main-panel').evaluate(node => getComputedStyle(node).borderBottomLeftRadius);
+    assert.equal(await bottomLeftRadius(), '0px');
+    await page.setViewportSize({ width: 1280, height: 800 });
+    assert.equal(await sidebar.count(), 0);
+    await setNativeSidebar(true);
+    await sidebar.waitFor();
+    assert.equal(await bottomLeftRadius(), '14px');
+    assert.equal((await sidebar.boundingBox()).width, 312);
+    await page.getByRole('button', { name: /新建任务/ }).click();
+    assert.equal((await sidebar.boundingBox()).width, 312);
+    await page.locator('.settings-nav').click();
+    await page.getByRole('button', { name: '返回工作台' }).click();
+    assert.equal((await sidebar.boundingBox()).width, 312);
+    console.log('PASS: sidebar drag and keyboard resizing, narrow-width clamp, and manual visibility');
+    console.log('PASS: desktop conversation card and shared sidebar backdrop at both widths and themes');
+  } finally { await page.close(); }
+}
+
+async function checkHistoryPagination(browser) {
+  const page = await browser.newPage({ viewport: { width: 1000, height: 620 } });
+  const first = { ...session, id: 'slow-history', task: 'Slow history' };
+  const second = { ...session, id: 'paged-history', task: 'Paged history' };
+  const short = { ...session, id: 'short-history', task: 'Short history' };
+  const snapshot = entry => ({ ...entry, active: false, events: [], pending: [], usage: [], attachments: [] });
+  const message = (seq, label) => ({ seq, slot: 'User', kind: 'user_message', created_at: session.created_at,
+    payload: { text: `${label}\n\n${'A complete history message. '.repeat(45)}` } });
+  let releaseSlow;
+  const slow = new Promise(resolve => { releaseSlow = resolve; });
+  let slowRequest;
+  const requested = new Promise(resolve => { slowRequest = resolve; });
+  const cursors = [];
+  const details = [];
+  try {
+    await page.routeWebSocket('**/ws/**', () => {});
+    await page.route('**/*', async route => {
+      const { pathname, searchParams } = new URL(route.request().url());
+      if (pathname === '/api/sessions') return route.fulfill({ json: [first, second, short] });
+      if (pathname === `/api/sessions/${first.id}`) {
+        slowRequest(); await slow;
+        return route.fulfill({ json: snapshot(first) }).catch(() => {});
+      }
+      if (pathname === `/api/sessions/${second.id}`) {
+        details.push(second.id);
+        assert.equal(searchParams.get('recent'), 'true');
+        return route.fulfill({ json: { ...snapshot(second), history_before: 10,
+          events: [message(10, 'Latest A'), message(11, 'Latest B'), message(12, 'Latest C')] } });
+      }
+      if (pathname === `/api/sessions/${short.id}`) {
+        details.push(short.id);
+        return route.fulfill({ json: { ...snapshot(short), history_before: null, events: [message(2, 'Short answer')] } });
+      }
+      if (pathname === `/api/sessions/${second.id}/history`) {
+        const before = searchParams.get('before');
+        cursors.push(before);
+        return route.fulfill({ json: before === '10'
+          ? { history_before: 5, events: [message(5, 'Older A'), message(6, 'Older B')] }
+          : { history_before: null, events: [message(1, 'Oldest A')] } });
+      }
+      if (pathname.startsWith('/api/')) return route.fulfill({ json: fixtures[pathname] ?? { logged_in: false } });
+      return route.fulfill({ path: path.join(__dirname, '../../../frontend/dist', pathname === '/' ? 'index.html' : pathname) });
+    });
+    await page.goto('http://workbench.test/?token=history-test');
+    await page.locator('.session-item').getByText(first.task).click();
+    await requested;
+    await page.locator('.history-opening').getByRole('status').waitFor();
+    assert.equal(await page.locator('.conversation-title strong').textContent(), first.task);
+    assert.equal(await page.locator('.session-item.selected strong').textContent(), first.task);
+    await page.locator('.session-item').getByText(second.task).click();
+    const timeline = page.locator('.timeline');
+    await timeline.getByText(/Latest A/).waitFor({ state: 'attached' });
+    releaseSlow();
+    assert.equal(await page.locator('.conversation-title strong').textContent(), second.task);
+    assert.deepEqual(cursors, []);
+    const olderButton = page.getByRole('button', { name: '加载更早记录' });
+    const anchor = timeline.getByText(/Latest A/);
+    const oldTop = await timeline.evaluate(node => {
+      const anchor = [...node.querySelectorAll('.event.user-event')].find(event => event.textContent.includes('Latest A'));
+      node.scrollTop = node.scrollTop + anchor.getBoundingClientRect().top - node.getBoundingClientRect().top - 60;
+      return anchor.getBoundingClientRect().top;
+    });
+    await olderButton.evaluate(button => button.click());
+    await timeline.getByText(/Older A/).waitFor({ state: 'attached' });
+    assert.ok(Math.abs(await anchor.evaluate(node => node.closest('.event').getBoundingClientRect().top) - oldTop) <= 2);
+    assert.deepEqual(cursors, ['10']);
+    await timeline.evaluate(node => { node.scrollTop = 0; });
+    await timeline.getByText(/Oldest A/).waitFor({ state: 'attached' });
+    assert.deepEqual(cursors, ['10', '5']);
+    assert.equal(await olderButton.count(), 0);
+    assert.equal(await timeline.getByText(/Latest A/).count(), 1);
+    await page.locator('.session-item').getByText(short.task).click();
+    await timeline.getByText(/Short answer/).waitFor({ state: 'attached' });
+    assert.equal(await olderButton.count(), 0);
+    await page.locator('.session-item').getByText(second.task).click();
+    await timeline.getByText(/Oldest A/).waitFor({ state: 'attached' });
+    await page.locator('.session-item').getByText(short.task).click();
+    await timeline.getByText(/Short answer/).waitFor({ state: 'attached' });
+    assert.deepEqual(details, [second.id, short.id]);
+    assert.deepEqual(cursors, ['10', '5']);
+    console.log('PASS: history opens immediately, restores the scroll anchor, and loads earlier rounds once');
+  } finally { releaseSlow(); await page.close(); }
+}
+
 async function run() {
   const browser = await chromium.launch({ channel: 'msedge', headless: true });
   try {
+    await checkDesktopConversation(browser);
+    await checkHistoryPagination(browser);
     await checkStreamingTurn(browser);
     await checkStreamingTurn(browser, true);
     await checkStopMenu(browser);
@@ -439,7 +657,6 @@ async function run() {
       await quickMenu.hover();
       await page.waitForFunction(background => getComputedStyle(document.querySelector('.role-quick-row .menu-trigger')).backgroundColor !== background, menuBackground);
       assert.equal(await quickRow.evaluate(node => getComputedStyle(node).backgroundColor), rowBackground);
-      if (width < 760) await page.locator('.mobile-nav').click();
       await page.locator('.settings-nav').click();
       const tabs = page.getByRole('tab');
       assert.equal(await tabs.count(), 6);

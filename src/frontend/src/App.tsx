@@ -2,6 +2,7 @@ import { Menu, ModelField } from './Menu';
 import { ComposerSettingsPopup } from './ComposerSettingsPopup';
 import { ComposerTooltips } from './ComposerTooltips';
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { createPortal } from 'react-dom';
 import Markdown, { defaultUrlTransform } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { hasCodeFence, visibleText } from './visibleText';
@@ -70,7 +71,8 @@ function MessageBody({ text, user = false }: { text: string; user?: boolean }) {
 type Theme = 'system' | 'light' | 'dark';
 type Payload = Record<string, any>;
 type TimelineEvent = ActivityEvent;
-type SessionSummary = { id: string; task: string; state: string; topology: string; level: string; created_at: string; workspace: string; archived_at: string | null };
+type SessionSummary = { id: string; task: string; state: string; topology: string; level: string; created_at: string; updated_at?: string; workspace: string; archived_at: string | null };
+const historyCacheLimit = 12;
 type Decision = { id: string; kind: string; name: string; payload: Payload };
 type AttachmentMeta = { id: string; name: string; media_type: string; size: number };
 type AttachmentDraft = AttachmentMeta & { path: string };
@@ -103,9 +105,10 @@ function AttachmentLink({ file, sessionId, token }: { file: AttachmentMeta; sess
 }
 type SessionQueue = MessageQueueState<QueuedMessage<AttachmentDraft>>;
 type SlotTurnOptions = { model?: string; reasoning_effort?: string; permission_preset?: string };
+type HistoryPage = { events: TimelineEvent[]; history_before?: number | null };
 type Session = SessionSummary & {
   workspace: string; result: string; error: string; active: boolean; high_order_mode: string;
-  pending: Decision[]; usage: Payload[]; events: TimelineEvent[]; attachments: AttachmentMeta[];
+  pending: Decision[]; usage: Payload[]; attachments: AttachmentMeta[];
   paused_call?: {id: string; slot: Slot; worker_id: string; ready: boolean} | null;
   orchestration_limits?: Partial<OrchestrationLimits>;
   orchestrating?: boolean;
@@ -116,7 +119,7 @@ type Session = SessionSummary & {
   slot_models?: Partial<Record<string, SlotModel>>;
   slot_turn_options?: Partial<Record<Slot, SlotTurnOptions>>;
   previous_slot_models?: Partial<Record<string, {through_seq: number; model: SlotModel}[]>>;
-};
+} & HistoryPage;
 type PlanApprovalMode = 'manual' | 'auto';
 type OrchestrationLimits = {
   max_orchestration_rounds: number;
@@ -749,6 +752,37 @@ function AccountSettingsCard({ role, savedCatalog, api, onChange: commitChange, 
   </section>;
 }
 
+const sidebarMinWidth = 144;
+const sidebarMaxWidth = 440;
+const sidebarDefaultWidth = 252;
+const conversationMinWidth = 340;
+const desktopMinWindowWidth = 800;
+
+function subscribeViewportWidth(onChange: () => void) {
+  window.addEventListener('resize', onChange);
+  return () => window.removeEventListener('resize', onChange);
+}
+
+function PaneToggle({ side, expanded, controls, onClick, buttonRef }: {
+  side: 'left' | 'right'; expanded: boolean; controls?: string; onClick: () => void; buttonRef?: React.Ref<HTMLButtonElement>;
+}) {
+  const label = `${expanded ? '收起' : '打开'}${side === 'left' ? '历史会话栏' : '右栏'}`;
+  const [hintAnchor, setHintAnchor] = useState<DOMRect | null>(null);
+  return <><button ref={buttonRef} type="button" className={`panel-toggle${side === 'right' && !expanded ? ' panel-toggle-open-right' : ''}`} aria-label={label}
+    aria-expanded={expanded} aria-controls={controls} onClick={onClick}
+    onPointerEnter={event => { if (event.pointerType !== 'touch') setHintAnchor(event.currentTarget.getBoundingClientRect()); }}
+    onPointerLeave={() => setHintAnchor(null)} onPointerDown={() => setHintAnchor(null)}>
+    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" aria-hidden="true">
+      <g transform={side === 'left' ? 'translate(24 0) scale(-1 1)' : undefined}>
+        <rect x="3" y="5" width="18" height="14" rx="2" /><path d="M15 5v14" />
+        {expanded && <path d="M17 7h2v10h-2z" fill="currentColor" stroke="none" />}
+      </g>
+    </svg>
+  </button>{hintAnchor && createPortal(<div className="pane-toggle-hint" aria-hidden="true" style={{
+    top: hintAnchor.bottom + 4, ...(side === 'left' ? { left: hintAnchor.left } : { right: window.innerWidth - hintAnchor.right }),
+  }}>{label}</div>, document.body)}</>;
+}
+
 export default function App() {
   const horizontalSettings = useSyncExternalStore(subscribeSettingsLayout, () => compactSettings().matches);
   const queryToken = new URLSearchParams(window.location.search).get('token') || '';
@@ -769,6 +803,24 @@ export default function App() {
   const [sessionActionError, setSessionActionError] = useState('');
   const [archiveLoadError, setArchiveLoadError] = useState('');
   const [current, setCurrent] = useState<Session | null>(null);
+  const historyCache = useMemo(() => new Map<string, Session>(), [token]);
+  useLayoutEffect(() => {
+    if (!current) return;
+    historyCache.delete(current.id);
+    if (current.active) return;
+    historyCache.set(current.id, current);
+    if (historyCache.size > historyCacheLimit) {
+      const oldest = historyCache.keys().next().value;
+      if (oldest !== undefined) historyCache.delete(oldest);
+    }
+  }, [current, historyCache]);
+  const [openingHistory, setOpeningHistory] = useState<{ session: SessionSummary; error?: string } | null>(null);
+  const [olderHistory, setOlderHistory] = useState<{ loading: boolean; error?: string }>({loading: false});
+  const historyRequest = useRef<AbortController | null>(null);
+  const historyCursor = useRef(current?.history_before);
+  historyCursor.current = current?.history_before;
+  const historyScrollAnchor = useRef<{ element?: Element; top: number; height: number; scrollTop: number } | null>(null);
+  const historyScrollTop = useRef(0);
   const [workspace, setWorkspace] = useState('');
   const [defaultWorkspace, setDefaultWorkspace] = useState('');
   const [defaultWorkspaceDraft, setDefaultWorkspaceDraft] = useState('');
@@ -795,6 +847,7 @@ export default function App() {
     removeEventListener: (event:'message', listener:(event:MessageEvent)=>void)=>void;
   }}}).chrome?.webview;
   const [panelExpanded, setPanelExpanded] = useState(false);
+  const [sidebarOpen, setSidebarOpen] = useState(true);
   const [browserSlot, setBrowserSlot] = useState<Slot>('Top');
   const [roles, setRoles] = useState<Record<Slot, Role>>({ Top: defaultRole('Top'), Mid: defaultRole('Mid'), Low: defaultRole('Low') });
   const [accounts, setAccounts] = useState<Role[]>([]);
@@ -813,14 +866,17 @@ export default function App() {
   const [page, setPage] = useState<'workbench' | 'settings'>('workbench');
   useEffect(() => {
     const listener = ({data}:MessageEvent) => {
-      if (data?.type === 'panel-visibility') setPanelExpanded(data.expanded === true);
+      if (data?.type === 'panel-visibility') {
+        setPanelExpanded(data.expanded === true);
+      }
+      if (data?.type === 'sidebar-visibility') setSidebarOpen(data.expanded === true);
     };
     desktopView?.addEventListener('message', listener);
     return () => desktopView?.removeEventListener('message', listener);
   }, [desktopView]);
   useEffect(() => {
-    desktopView?.postMessage(page === 'settings' ? 'panel:settings' : current?.id ?? '');
-  }, [desktopView, page, current?.id]);
+    desktopView?.postMessage(page === 'settings' ? 'panel:settings' : current?.id ?? openingHistory?.session.id ?? '');
+  }, [desktopView, page, current?.id, openingHistory?.session.id]);
   useEffect(() => {
     desktopView?.postMessage(`panel:workspace:${workspace}`);
   }, [desktopView, workspace]);
@@ -857,7 +913,24 @@ export default function App() {
   const [slotAccountDraft, setSlotAccountDraft] = useState<Partial<Record<Slot, string>>>({});
   const [slotAccountSaving, setSlotAccountSaving] = useState(false);
   const [slotAccountError, setSlotAccountError] = useState('');
-  const [sidebarOpen, setSidebarOpen] = useState(false);
+  const sidebarToggleButton = useRef<HTMLButtonElement>(null);
+  const restoreSidebarToggleFocus = useRef(false);
+  const toggleSidebar = () => {
+    restoreSidebarToggleFocus.current = document.activeElement === sidebarToggleButton.current;
+    setSidebarOpen(open => !open);
+  };
+  useLayoutEffect(() => {
+    if (!restoreSidebarToggleFocus.current) return;
+    restoreSidebarToggleFocus.current = false;
+    sidebarToggleButton.current?.focus({preventScroll: true});
+  }, [sidebarOpen]);
+  const [preferredSidebarWidth, setPreferredSidebarWidth] = useState(sidebarDefaultWidth);
+  const viewportWidth = useSyncExternalStore(subscribeViewportWidth, () => window.innerWidth);
+  const conversationWidthReserve = desktopView ? desktopMinWindowWidth - sidebarMinWidth : conversationMinWidth;
+  const maxSidebarWidth = Math.max(sidebarMinWidth, Math.min(sidebarMaxWidth, viewportWidth - conversationWidthReserve));
+  const clampSidebarWidth = (width: number) => Math.max(sidebarMinWidth, Math.min(maxSidebarWidth, width));
+  const sidebarWidth = clampSidebarWidth(preferredSidebarWidth);
+  const sidebarDrag = useRef<{ pointerId: number; offset: number } | null>(null);
   const [error, setError] = useState('');
   const [fileError, setFileError] = useState<{scope: number; message: string} | null>(null);
   const [busy, setBusy] = useState(false);
@@ -911,16 +984,23 @@ export default function App() {
   }, []);
 
   const api = useCallback(async (path: string, options: RequestInit = {}) => {
-    const response = await fetch(path, {
-      ...options,
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}`, ...(options.headers || {}) },
-    });
-    if (!response.ok) {
-      const body = await response.json().catch(() => ({ detail: `HTTP ${response.status}` }));
-      throw new Error(body.detail || `HTTP ${response.status}`);
+    const changedSession = options.method && !/^(GET|HEAD)$/i.test(options.method)
+      ? /^\/api\/sessions\/([^/?]+)/.exec(path)?.[1] : undefined;
+    if (changedSession) historyCache.delete(changedSession);
+    try {
+      const response = await fetch(path, {
+        ...options,
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}`, ...(options.headers || {}) },
+      });
+      if (!response.ok) {
+        const body = await response.json().catch(() => ({ detail: `HTTP ${response.status}` }));
+        throw new Error(body.detail || `HTTP ${response.status}`);
+      }
+      return await response.json();
+    } finally {
+      if (changedSession) historyCache.delete(changedSession);
     }
-    return response.json();
-  }, [token]);
+  }, [token, historyCache]);
 
   const fileCheckSession = current?.id ?? '';
   const fileCheckWorkspace = current?.workspace || workspace || defaultWorkspace || builtInWorkspace;
@@ -1009,26 +1089,23 @@ export default function App() {
   }, [api, token]);
 
   const navigationVersion = useRef(0);
-  const loadSession = useCallback(async (id: string, resetComposer = false) => {
+  const loadSession = useCallback(async (id: string, signal?: AbortSignal) => {
     const generation = navigationVersion.current;
     try {
-      const session: Session = await api(`/api/sessions/${id}`);
-      if (generation !== navigationVersion.current) return;
+      const session: Session = await api(`/api/sessions/${id}${signal ? '?recent=true' : ''}`, {signal});
+      if (generation !== navigationVersion.current || signal?.aborted) return;
       setCurrent(previous => previous?.id === id
         ? { ...session, events: mergeTimelineEvents(session.events, previous.events) }
         : session);
       setLevel(session.level);
       setWorkspace(session.workspace);
-      if (resetComposer) {
-        setTask('');
-        setSendTarget('main');
-        setAttachments([]);
-        setRetryDraft(null);
-        attachmentDragDepth.current = 0;
-        setAttachmentDragActive(false);
-      }
+      if (signal) setOpeningHistory(null);
       setError('');
-    } catch (e) { setError(String(e)); }
+    } catch (reason) {
+      if (generation !== navigationVersion.current || signal?.aborted) return;
+      if (signal) setOpeningHistory(previous => previous && {...previous, error: String(reason)});
+      else setError(String(reason));
+    }
   }, [api]);
 
   useEffect(() => { loadSessions(); }, [loadSessions]);
@@ -1048,13 +1125,78 @@ export default function App() {
     setInspector(null);
   };
 
-  const openSession = (id: string) => {
+  const resetHistoryNavigation = () => {
     navigationVersion.current++;
+    historyRequest.current?.abort();
+    historyRequest.current = null;
+    historyScrollAnchor.current = null;
+    setOpeningHistory(null);
+    setOlderHistory({loading: false});
+  };
+
+  const openSession = (session: SessionSummary) => {
+    if (session.id === current?.id && page === 'workbench') return;
+    const cached = historyCache.get(session.id);
+    const reusable = cached && (cached.archived_at ?? null) === (session.archived_at ?? null) &&
+      (!session.updated_at || !cached.updated_at || cached.updated_at >= session.updated_at);
+    resetHistoryNavigation();
+    setCurrent(reusable ? cached : null);
+    selectedSession.current = reusable ? cached.id : undefined;
     resetDraftSettings();
     setSessionActionError('');
+    setError('');
+    setTask('');
+    setSendTarget('main');
+    setAttachments([]);
+    setRetryDraft(null);
+    attachmentDragDepth.current = 0;
+    setAttachmentDragActive(false);
     setPage('workbench');
-    setSidebarOpen(false);
-    void loadSession(id, true);
+    if (reusable) {
+      setLevel(cached.level);
+      setWorkspace(cached.workspace);
+      return;
+    }
+    historyCache.delete(session.id);
+    setOpeningHistory({session});
+    const request = new AbortController();
+    historyRequest.current = request;
+    void loadSession(session.id, request.signal).finally(() => {
+      if (historyRequest.current === request) historyRequest.current = null;
+    });
+  };
+
+  const loadOlderHistory = async () => {
+    const id = current?.id;
+    const before = current?.history_before;
+    if (!id || before == null || historyRequest.current) return;
+    const request = new AbortController();
+    historyRequest.current = request;
+    setOlderHistory({loading: true});
+    try {
+      const older: HistoryPage = await api(`/api/sessions/${id}/history?before=${before}`, {signal: request.signal});
+      if (request.signal.aborted || selectedSession.current !== id) return;
+      if (historyCursor.current !== before) { setOlderHistory({loading: false}); return; }
+      const timeline = timelineRef.current;
+      const content = timelineContentRef.current;
+      if (timeline && content) {
+        const viewportTop = timeline.getBoundingClientRect().top;
+        const control = content.querySelector('.history-page-control');
+        let element = control?.nextElementSibling;
+        while (element && element.getBoundingClientRect().bottom <= viewportTop) element = element.nextElementSibling;
+        historyScrollAnchor.current = {element: element ?? undefined, top: element?.getBoundingClientRect().top ?? 0,
+          height: timeline.scrollHeight, scrollTop: timeline.scrollTop};
+        followTimelineRef.current = false;
+      }
+      setCurrent(previous => previous?.id === id && previous.history_before === before ? {
+        ...previous, events: mergeTimelineEvents(older.events, previous.events), history_before: older.history_before,
+      } : previous);
+      setOlderHistory({loading: false});
+    } catch (reason) {
+      if (!request.signal.aborted && selectedSession.current === id) setOlderHistory({loading: false, error: String(reason)});
+    } finally {
+      if (historyRequest.current === request) historyRequest.current = null;
+    }
   };
 
   const manageSession = async (session: SessionSummary, action: 'archive' | 'restore' | 'delete', deleteNative = false) => {
@@ -1073,7 +1215,7 @@ export default function App() {
       if (current?.id === session.id && generation === navigationVersion.current) {
         if (action === 'restore') await loadSession(session.id);
         else {
-          navigationVersion.current++;
+          resetHistoryNavigation();
           setRetryDraft(null);
           setCurrent(null); setWorkspace(''); setTask(''); setSendTarget('main'); clearAttachments(); setInspector(null);
         }
@@ -1096,6 +1238,7 @@ export default function App() {
     if (!current) return;
     const socket = new WebSocket(`ws://${window.location.host}/ws/${current.id}?token=${encodeURIComponent(token)}`);
     socket.onmessage = message => {
+      if (selectedSession.current !== current.id) return;
       let data: Payload;
       try { data = JSON.parse(message.data); } catch { return; }
       if (data.type === 'event' && data.session_id === current.id && data.payload &&
@@ -1121,7 +1264,7 @@ export default function App() {
 
   useEffect(() => {
     if (!current?.active) return;
-    const timer = window.setInterval(() => loadSession(current.id), 2000);
+    const timer = window.setInterval(() => { if (selectedSession.current === current.id) void loadSession(current.id); }, 2000);
     return () => window.clearInterval(timer);
   }, [current?.id, current?.active, loadSession]);
 
@@ -1171,6 +1314,7 @@ export default function App() {
 
     followTimelineRef.current = true;
     scrollTimelineToLatest();
+    historyScrollTop.current = timeline.scrollTop;
     const observer = new ResizeObserver(scrollTimelineToLatest);
     observer.observe(timeline);
     observer.observe(content);
@@ -1178,8 +1322,18 @@ export default function App() {
   }, [page, current?.id, token, scrollTimelineToLatest]);
 
   useLayoutEffect(() => {
+    const anchor = historyScrollAnchor.current;
+    const timeline = timelineRef.current;
+    if (anchor && timeline) {
+      historyScrollAnchor.current = null;
+      timeline.scrollTop = anchor.element?.isConnected
+        ? timeline.scrollTop + anchor.element.getBoundingClientRect().top - anchor.top
+        : anchor.scrollTop + timeline.scrollHeight - anchor.height;
+      historyScrollTop.current = timeline.scrollTop;
+      return;
+    }
     scrollTimelineToLatest();
-  }, [current?.events, scrollTimelineToLatest]);
+  }, [current?.events, current?.history_before, olderHistory.loading, scrollTimelineToLatest]);
 
   const topology = current?.topology ?? draftTopology ?? topologyForRoles(roles);
   const effectiveLevel = taskLevelForTopology(topology, level);
@@ -1418,7 +1572,6 @@ export default function App() {
     cancelAccount();
     setSessionActionError('');
     setInspector(null);
-    setSidebarOpen(false);
     closeSessionMenu();
     setSettingsTab('general');
     setPage('settings');
@@ -1737,7 +1890,8 @@ export default function App() {
 
   const appendedAttachmentIds = new Set(current?.events.flatMap(event => event.kind === 'user_message' && Array.isArray(event.payload.attachments)
     ? event.payload.attachments.map((file: AttachmentMeta) => file.id) : []) ?? []);
-  const initialAttachments = current?.attachments.filter(file => !appendedAttachmentIds.has(file.id)) ?? [];
+  const initialAttachments = current && current.history_before == null
+    ? current.attachments.filter(file => !appendedAttachmentIds.has(file.id)) : [];
   const draftMentions = [...new Map(fileMentions(task).map(file => [JSON.stringify([file.path, file.line, file.column]), file])).entries()];
   return (
     <OpenConversationUrl.Provider value={desktopView ? url => desktopView.postMessage(`panel:link:${url}`) : null}>
@@ -1749,20 +1903,23 @@ export default function App() {
       })}).catch(reason => {
         if (scope === navigationVersion.current) setFileError({scope, message: String(reason instanceof Error ? reason.message : reason)});
       });
-    }}><div className={`app-shell ${page === 'settings' ? 'settings-shell' : sidebarOpen ? 'sidebar-open' : ''}`}>
+    }}><div className={`app-shell${desktopView && page === 'workbench' ? ` desktop-workbench${sidebarOpen ? '' : ' sidebar-collapsed'}${panelExpanded ? ' right-pane-expanded' : ''}` : ''}${page === 'settings' ? ' settings-shell' : ''}`}
+      style={page === 'workbench' && sidebarOpen ? { gridTemplateColumns: `${sidebarWidth}px minmax(0, 1fr)` } : undefined}>
       {page === 'workbench' && <>
-      {sidebarOpen && <button className="sidebar-backdrop" aria-label="关闭会话列表" onClick={() => setSidebarOpen(false)} />}
-      <aside className="sidebar">
-        <div className="brand"><div className="brand-mark"><ConsoleGlyph name="console" /></div><div><strong>Tri-Agent</strong><span>WORKBENCH</span></div></div>
-        <button className="new-task" onClick={() => { navigationVersion.current++; resetDraftSettings(); setPage('workbench'); setCurrent(null); setWorkspace(''); setTask(''); setSendTarget('main'); setRetryDraft(null); clearAttachments(); setSidebarOpen(false); setSessionActionError(''); setError(''); }}><span>＋</span> 新建任务</button>
+      <aside className="sidebar" id="session-sidebar" aria-label="历史会话" hidden={!sidebarOpen}>
+        <div className="brand">
+          {!desktopView && sidebarOpen && <PaneToggle side="left" expanded controls="session-sidebar" onClick={toggleSidebar} buttonRef={sidebarToggleButton} />}
+          <img className="brand-app-icon" src="/workbench-icon.svg" alt="" width="33" height="33" /><div><strong>Tri-Agent</strong><span>WORKBENCH</span></div>
+        </div>
+        <button className="new-task" onClick={() => { resetHistoryNavigation(); selectedSession.current = undefined; resetDraftSettings(); setPage('workbench'); setCurrent(null); setWorkspace(''); setTask(''); setSendTarget('main'); setRetryDraft(null); clearAttachments(); setSessionActionError(''); setError(''); }}><span>＋</span> 新建任务</button>
         <div className="section-label">历史会话</div>
         <div className="session-list">
           {sessions.map(session => {
             const actionsDisabled = busy || !!sessionAction || (current?.id === session.id && current.active);
             return <div key={session.id} className="session-row">
-            <button type="button" className={`session-item ${current?.id === session.id ? 'selected' : ''}`}
+            <button type="button" className={`session-item ${(openingHistory?.session.id ?? current?.id) === session.id ? 'selected' : ''}`}
               aria-haspopup="menu" aria-expanded={sessionMenu?.id === session.id}
-              onClick={() => openSession(session.id)} onContextMenu={event => {
+              onClick={() => openSession(session)} onContextMenu={event => {
                 event.preventDefault();
                 setSessionMenu({ id: session.id, x: event.clientX, y: event.clientY, trigger: event.currentTarget });
               }} onKeyDown={event => {
@@ -1796,6 +1953,28 @@ export default function App() {
             <circle cx="12" cy="12" r="3" />
           </svg></span><strong>设置</strong>
         </button>
+        <div className="sidebar-resizer" role="separator" aria-label="调整历史会话栏宽度" aria-orientation="vertical"
+          aria-controls="session-sidebar" aria-valuemin={sidebarMinWidth} aria-valuemax={maxSidebarWidth} aria-valuenow={sidebarWidth} tabIndex={0}
+          onPointerDown={event => {
+            if (event.button !== 0 || sidebarDrag.current) return;
+            event.currentTarget.focus({preventScroll: true});
+            event.currentTarget.setPointerCapture(event.pointerId);
+            sidebarDrag.current = { pointerId: event.pointerId, offset: event.clientX - sidebarWidth };
+            event.preventDefault();
+          }} onPointerMove={event => {
+            const drag = sidebarDrag.current;
+            if (!drag || drag.pointerId !== event.pointerId) return;
+            const width = clampSidebarWidth(Math.round(event.clientX - drag.offset));
+            if (width !== sidebarWidth) setPreferredSidebarWidth(width);
+          }} onLostPointerCapture={event => {
+            if (sidebarDrag.current?.pointerId === event.pointerId) sidebarDrag.current = null;
+          }} onKeyDown={event => {
+            const width = event.key === 'ArrowLeft' ? sidebarWidth - 16 : event.key === 'ArrowRight' ? sidebarWidth + 16
+              : event.key === 'Home' ? sidebarMinWidth : event.key === 'End' ? maxSidebarWidth : null;
+            if (width === null) return;
+            event.preventDefault();
+            if (clampSidebarWidth(width) !== sidebarWidth) setPreferredSidebarWidth(clampSidebarWidth(width));
+          }} />
       </aside>
       {sessionMenu && menuSession && <SessionContextMenu anchor={sessionMenu} onClose={closeSessionMenu}
         disabled={busy || !!sessionAction || (current?.id === menuSession.id && current.active)}
@@ -1851,7 +2030,7 @@ export default function App() {
              : !archivedSessions.length ? <p>暂无已归档会话</p>
              : <ul>{archivedSessions.map(session => <li key={session.id}>
                  <div><strong>{session.task}</strong><small>{session.workspace}</small></div>
-                 <button type="button" disabled={!!sessionAction} onClick={() => openSession(session.id)}>查看</button>
+                 <button type="button" disabled={!!sessionAction} onClick={() => openSession(session)}>查看</button>
                  <button type="button" disabled={!!sessionAction || busy} onClick={() => manageSession(session, 'restore')}>恢复</button>
                  <button type="button" className="archive-delete-button" disabled={!!sessionAction || busy}
                    aria-label={`删除归档会话：${session.task}`} onClick={() => setPendingDelete(session)}>删除</button>
@@ -1932,7 +2111,7 @@ export default function App() {
         </section>
       </main>}
 
-      {page === 'workbench' && <main className={`main-panel ${current ? 'thread-view' : 'new-view'}`}
+      {page === 'workbench' && <main className={`main-panel ${current ? 'thread-view' : openingHistory ? 'history-opening' : 'new-view'}`}
         onDragEnter={event => {
           if (!hasFileTransfer(event.dataTransfer)) return;
           event.preventDefault();
@@ -1956,17 +2135,11 @@ export default function App() {
           } else if (!event.defaultPrevented && handleAttachmentDrop(event.dataTransfer)) event.preventDefault();
         }}>
         {attachmentDragActive && !busy && !current?.archived_at && <div className="attachment-drop-status"><strong>释放以添加本机文件引用</strong><span>只解析路径，不复制、不上传文件</span></div>}
-        <header className="topbar">
-          <button className="mobile-nav" aria-label="打开会话列表" onClick={() => setSidebarOpen(true)}>会话</button>
-          <div className="conversation-title"><strong>{current ? current.task : '新会话'}</strong>{current && <span>{current.workspace}</span>}</div>
+        <header className="topbar conversation-topbar">
+          {!desktopView && !sidebarOpen && <PaneToggle side="left" expanded={false} controls="session-sidebar" onClick={toggleSidebar} buttonRef={sidebarToggleButton} />}
+          <div className="conversation-title"><strong>{current?.task ?? openingHistory?.session.task ?? '新会话'}</strong>{(current || openingHistory) && <span>{current?.workspace ?? openingHistory?.session.workspace}</span>}</div>
           <div className="top-actions">
-            {desktopView && <button type="button" className="settings-button panel-toggle" aria-label={panelExpanded ? '收起右栏' : '打开右栏'}
-              title={panelExpanded ? '收起右栏' : '打开右栏'} aria-expanded={panelExpanded} onClick={() => desktopView.postMessage('panel:toggle')}>
-              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" aria-hidden="true">
-                <rect x="3" y="5" width="18" height="14" rx="2" /><path d="M15 5v14" />
-                {panelExpanded && <path d="M17 7h2v10h-2z" fill="currentColor" stroke="none" />}
-              </svg>
-            </button>}
+            {desktopView && !panelExpanded && !openingHistory && <PaneToggle side="right" expanded={false} onClick={() => desktopView.postMessage('panel:toggle')} />}
           </div>
         </header>
         {current && (current.archived_at || sessionActionError) && <div className="session-management">
@@ -1976,11 +2149,18 @@ export default function App() {
 
         {fileError?.scope === navigationVersion.current && <div className="file-action-error error-line" role="alert">{fileError.message}
           <button type="button" aria-label="关闭文件提示" onClick={() => setFileError(null)}>×</button></div>}
-        <section className="timeline" ref={timelineRef} onScroll={event => {
+        <section className="timeline" ref={timelineRef} aria-busy={Boolean(openingHistory && !openingHistory.error)} onScroll={event => {
           const {scrollHeight, scrollTop, clientHeight} = event.currentTarget;
           followTimelineRef.current = scrollHeight - scrollTop - clientHeight <= 16;
+          const scrollingUp = scrollTop < historyScrollTop.current;
+          historyScrollTop.current = scrollTop;
+          if (scrollingUp && scrollTop <= 24 && !olderHistory.error) void loadOlderHistory();
         }}>
           <div className="timeline-inner" ref={timelineContentRef}>
+            {openingHistory && <div className="history-page-control">
+              {openingHistory.error ? <><span role="alert">读取会话失败：{openingHistory.error}</span><button type="button" onClick={() => openSession(openingHistory.session)}>重试</button></>
+                : <span role="status">正在加载会话…</span>}
+            </div>}
             {current && <article className="event user-event role-user" aria-label="你的任务">
               <div className="event-content"><EventHeading slot="User" createdAt={current.created_at} /><div className="event-bubble"><MessageBody text={current.task} user /></div>
                 <UserMessageActions text={current.task} editLabel={stopped?.seq === null ? '编辑并重发' : '编辑为新任务'}
@@ -1990,6 +2170,10 @@ export default function App() {
             </article>}
             {current && !!initialAttachments.length && <div className="session-attachments" aria-label="本次任务附件">
               <span>任务附件</span>{initialAttachments.map(item => <AttachmentLink key={item.id} file={item} sessionId={current.id} token={token} />)}
+            </div>}
+            {current?.history_before != null && <div className="history-page-control">
+              <button type="button" disabled={olderHistory.loading} onClick={() => void loadOlderHistory()}>{olderHistory.loading ? '正在加载更早记录…' : '加载更早记录'}</button>
+              {olderHistory.error && <span role="alert">读取更早记录失败：{olderHistory.error}</span>}
             </div>}
             {current && agentTimeline(current.events).map(item => {
               if (item.kind === 'handoff') return <HandoffPrompt key={item.id} event={item.event} status={item.status}
@@ -2067,7 +2251,7 @@ export default function App() {
               })}
             </section>
           </details>}
-        {!current?.archived_at && <ComposerTooltips>
+        {!openingHistory && !current?.archived_at && <ComposerTooltips>
           {!current && <div className="welcome"><span className="welcome-emblem"><ConsoleGlyph name="console" /></span><h1>今天想完成什么？</h1><p>从一个问题开始，或添加文件让模型一起处理。</p></div>}
           {!current && <div className="composer-workspace workspace-path-row">
             <WorkspacePath path={workspace || defaultWorkspace || builtInWorkspace} label="更改对话工作区" tooltip="选择当前对话的工作目录" disabled={busy || attachmentBusy} onPick={() => void pickWorkspace('conversation')} />

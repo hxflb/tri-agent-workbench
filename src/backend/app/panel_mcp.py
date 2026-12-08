@@ -54,7 +54,8 @@ class PanelLease:
         self.server = ThreadingHTTPServer(('127.0.0.1',0),Handler)
         self.temp = tempfile.TemporaryDirectory(prefix='workbench-panel-mcp-')
         self.path = Path(self.temp.name)/'mcp.json'
-        spec = self.spec = {'command':sys.executable,'args':[str(Path(__file__).resolve())], 'env':{
+        args = ['--panel-mcp'] if getattr(sys, 'frozen', False) else [str(Path(__file__).resolve())]
+        spec = self.spec = {'command':sys.executable,'args':args, 'env':{
             'PANEL_PORT':str(self.server.server_port), 'PANEL_CAPABILITY':token}}
         self.path.write_text(json.dumps({'mcpServers':{'panel':spec}}),encoding='utf-8')
         self.dsh_patch = self.path.with_name('panel.yml')

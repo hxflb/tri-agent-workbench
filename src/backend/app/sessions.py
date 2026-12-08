@@ -136,10 +136,11 @@ def session_runtime_data(runtime):
 
 
 class SessionController:
-    def __init__(self, session_id, dispatcher, store):
+    def __init__(self, session_id, dispatcher, store, notify_completion=None):
         self.id = session_id
         self.dispatcher = dispatcher
         self.store = store
+        self.notify_completion = notify_completion
         self.task = None
         self.orchestrating = False
         self.auto_approved_plans = []
@@ -217,13 +218,15 @@ class SessionController:
         waiter.set_result(bool(approved))
         return True
 
-    async def _execute(self, operation):
+    async def _execute(self, operation, *, direct=False):
         self.native_diffs.clear()
         before = ({}, False)
+        completed = False
         try:
             before = await asyncio.to_thread(workspace_snapshot, self.dispatcher.workspace)
             result = await operation()
             self.store.update_session(self.id, state=self.dispatcher.state, result=result, error='')
+            completed = direct or self.dispatcher.state == State.DONE
         except asyncio.CancelledError:
             self.store.update_session(self.id, state=self.dispatcher.state, error='会话任务已取消。')
             raise
@@ -242,6 +245,8 @@ class SessionController:
             self.store.save_changes(self.id, report)
             self.store.save_usage(self.id, self.dispatcher.usage.records(self.id))
             self.store.update_session(self.id, state=self.dispatcher.state)
+            if completed and self.notify_completion:
+                await asyncio.to_thread(self.notify_completion)
             self.publish({'type': 'finished', 'session_id': self.id})
 
     async def run(self, task, level, attachments, retry_stopped, turn_options):
@@ -251,7 +256,7 @@ class SessionController:
     async def run_direct(self, slot, task, attachments, require_resume, turn_options, retry_stopped):
         await self._execute(lambda: self.dispatcher.intervene(
             slot, task, attachments=attachments, require_resume=require_resume, turn_options=turn_options,
-            retry_stopped=retry_stopped))
+            retry_stopped=retry_stopped), direct=True)
 
     def _ensure_inactive(self):
         if self.task and not self.task.done():
@@ -632,7 +637,8 @@ class SessionService:
         dispatcher.native_sessions.update(native_sessions or {})
         if state is not None:
             dispatcher.machine.restore(state)
-        controller = SessionController(session_id, dispatcher, self.store)
+        controller = SessionController(session_id, dispatcher, self.store,
+                                       notify_completion=self.panel.notify_task_completed if self.panel else None)
         dispatcher.on_event = controller.emit
         dispatcher.gate_handler = controller.gate
         dispatcher.permission_handler = controller.permission
@@ -1033,11 +1039,11 @@ class SessionService:
         if archived:
             self.close_browser(session_id)
 
-    def close_browser(self, session_id):
+    def close_browser(self, session_id, *, close_panel=True):
         controller = self.controllers.get(session_id)
         owned = getattr(getattr(controller.dispatcher,'panel',None),'preview_service',None) if controller else None
         if owned: owned.close()
-        if self.panel and self.panel.ready:
+        if close_panel and self.panel and self.panel.ready:
             self.panel.request('drop', session_id)
         if controller and controller.dispatcher.browser:
             controller.dispatcher.browser.close()

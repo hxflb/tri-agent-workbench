@@ -52,7 +52,9 @@ class BrowserSession:
 
     def _start(self):
         node = shutil.which('node')
-        if not node or not CLI.is_file():
+        if not node and CLI.is_file():
+            raise ValueError('隔离浏览器工具需要 Node.js 20+。')
+        if not CLI.is_file():
             raise ValueError('浏览器工具未安装：需要 Node.js 20+，并在项目执行 npm ci --prefix browser-runtime。')
         self.directory = tempfile.TemporaryDirectory(prefix='workbench-edge-', ignore_cleanup_errors=True)
         env = {key: value for key, value in os.environ.items() if key.upper() in {

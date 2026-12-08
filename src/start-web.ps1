@@ -36,9 +36,8 @@ try {
         }
     } finally { Pop-Location }
 
-    $arguments = @('-m', 'backend.app.main')
+    $arguments = @(if ($NoOpen) { '-m', 'backend.app.main' } else { 'desktop.py' })
     if ($PSBoundParameters.ContainsKey('Port')) { $arguments += @('--port', "$Port") }
-    if (-not $NoOpen) { $arguments += '--open' }
     python @arguments
     exit $LASTEXITCODE
 } finally { Pop-Location }

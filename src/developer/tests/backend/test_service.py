@@ -20,6 +20,7 @@ from backend.app.adapters.base import EventKind, StreamEvent
 from backend.app.attachments import AttachmentError, clipboard_attachment_paths, resolve_attachments
 from backend.app.auth import AuthManager
 from backend.app.main import _edge_workbench_profile, _open_app, _wait_for_window_close, _window_arguments, create_app
+from backend.app.orchestrator.state_machine import State
 from backend.app.runtime import RuntimeManager
 from backend.app.sessions import (DEFAULT_ORCHESTRATION_LIMITS, ORCHESTRATION_LIMIT_BOUNDS,
                                   SessionConflict, SessionController, SessionService, parse_orchestration_limits)
@@ -279,6 +280,43 @@ class AttachmentClipboardTest(unittest.TestCase):
 
 
 class ApiTest(unittest.TestCase):
+    def test_history_pages_keep_complete_rounds_and_match_full_snapshot(self):
+        with tempfile.TemporaryDirectory() as root, closing(WorkbenchStore(Path(root) / 'db.sqlite')) as store:
+            options = dict(workspace=root, task='test', topology='1-agent', high_order_mode='hierarchical_gate', level='L1', state='DONE')
+            session_id = store.create_session(**options)
+            other_id = store.create_session(**options)
+            store.append_event(session_id, 'Top', 'message', {'text': 'initial reply'})
+            boundaries = []
+            for index in range(11):
+                boundaries.append(store.append_event(session_id, 'User', 'user_message', {'text': str(index)}))
+                store.append_event(other_id, 'User', 'user_message', {'text': 'not part of this session'})
+                for _ in range(40):
+                    store.append_event(session_id, 'Top', 'thought', {'text': 'thinking'})
+                store.append_event(session_id, 'Top', 'message', {'text': 'reply'})
+            route = f'/api/sessions/{session_id}'
+            with TestClient(create_app(store=store, token='test'), headers={'Authorization': 'Bearer test'}) as client:
+                full = client.get(route).json()
+                self.assertNotIn('history_before', full)
+                short_route = f'/api/sessions/{other_id}'
+                short = client.get(short_route, params={'recent': True}).json()
+                self.assertIsNone(short['history_before'])
+                self.assertEqual(short['events'], client.get(short_route).json()['events'])
+                recent = client.get(route, params={'recent': True}).json()
+                self.assertEqual((recent['history_before'], len(recent['events'])), (boundaries[7], 168))
+                middle = client.get(f'{route}/history', params={'before': recent['history_before']}).json()
+                self.assertEqual((middle['history_before'], len(middle['events'])), (boundaries[3], 168))
+                oldest = client.get(f'{route}/history', params={'before': middle['history_before']}).json()
+                self.assertIsNone(oldest['history_before'])
+                self.assertEqual(oldest['events'] + middle['events'] + recent['events'], full['events'])
+                self.assertEqual(client.get(f'{route}/history', params={'before': 2**63}).status_code, 422)
+                self.assertEqual(client.get(f'/api/sessions/missing/history', params={'before': 1}).status_code, 404)
+                large_id = store.create_session(**options)
+                store.append_event(large_id, 'Top', 'message', {'text': '甲' * 180000})
+                last_boundary = store.append_event(large_id, 'User', 'user_message', {'text': 'follow-up'})
+                store.append_event(large_id, 'Top', 'message', {'text': 'reply'})
+                large = client.get(f'/api/sessions/{large_id}', params={'recent': True}).json()
+                self.assertEqual((large['history_before'], len(large['events'])), (last_boundary, 2))
+
     def test_conversation_file_check_validates_without_opening_the_panel(self):
         with tempfile.TemporaryDirectory() as root, closing(WorkbenchStore(Path(root) / 'db.sqlite')) as store:
             workspace = Path(root) / 'workspace'
@@ -947,6 +985,36 @@ class ApiTest(unittest.TestCase):
                     pass
             self.assertEqual(denied.exception.code, 1008)
             app.state.service.store.close()
+
+
+class TaskCompletionNotificationTest(unittest.IsolatedAsyncioTestCase):
+    async def test_notifies_once_per_successful_request(self):
+        with tempfile.TemporaryDirectory() as root:
+            dispatcher = SimpleNamespace(workspace=Path(root), usage=mock.Mock(), state=State.DONE,
+                                         run=mock.AsyncMock(return_value='answer'),
+                                         intervene=mock.AsyncMock(return_value='direct answer'))
+            notify = mock.Mock()
+            controller = SessionController('session', dispatcher, mock.Mock(), notify_completion=notify)
+            await controller.run('task', 'L1', (), False, None)
+            self.assertEqual(notify.call_count, 1)
+            dispatcher.state = State.IDLE
+            await controller.run_direct('Top', 'task', (), False, None, False)
+            self.assertEqual(notify.call_count, 2)
+
+    async def test_no_notification_on_failure_stop_or_cancellation(self):
+        with tempfile.TemporaryDirectory() as root:
+            dispatcher = SimpleNamespace(workspace=Path(root), usage=mock.Mock(), state=State.ABORTED_PAUSED,
+                                         run=mock.AsyncMock(return_value='review rejected'))
+            notify = mock.Mock()
+            controller = SessionController('session', dispatcher, mock.Mock(), notify_completion=notify)
+            await controller.run('task', 'L3', (), False, None)
+            dispatcher.state = State.DONE
+            dispatcher.run.side_effect = RuntimeError('request failed')
+            await controller.run('task', 'L1', (), False, None)
+            dispatcher.run.side_effect = asyncio.CancelledError
+            with self.assertRaises(asyncio.CancelledError):
+                await controller.run('task', 'L1', (), False, None)
+            notify.assert_not_called()
 
 
 class ServiceFlowTest(unittest.TestCase):

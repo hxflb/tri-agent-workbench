@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import ctypes
+from contextlib import nullcontext
 import json
 import os
 import re
@@ -36,6 +37,7 @@ from .native_handoff import register_handoffs
 from .panel import PanelBridge, preview, preview_local, resolve_local_file
 from .native_tasks import register_native_tasks
 from .maintenance import register_maintenance
+from .single_instance import DESKTOP_ACTIVATION_EVENT, desktop_instance
 
 
 def _authorized(request, token):
@@ -495,11 +497,14 @@ def create_app(*, store=None, runtime_manager=None, token=None, static_dir=None,
         return {'turn_options': options}
 
     @app.get('/api/sessions/{session_id}')
-    def snapshot(session_id):
+    def snapshot(session_id, recent: bool = False):
         result = service.snapshot(session_id)
         if not result:
             return JSONResponse({'detail': '会话不存在'}, status_code=404)
-        result['events'] = service.events(session_id)
+        if recent and not result['active']:
+            result.update(service.store.history_page(session_id))
+        else:
+            result['events'] = service.events(session_id)
         config = service.store.runtime_snapshot(session_id) or {}
         result['plan_approval_mode'] = config.get('plan_approval_mode', 'manual')
         if 'initial_target_slot' in config:
@@ -514,6 +519,12 @@ def create_app(*, store=None, runtime_manager=None, token=None, static_dir=None,
             for slot, history in config.get('previous_slots', {}).items()
         }
         return result
+
+    @app.get('/api/sessions/{session_id}/history')
+    def session_history(session_id: str, before: Annotated[int, Query(gt=0, le=2**63 - 1)]):
+        if not service.store.get_session(session_id):
+            return JSONResponse({'detail': '会话不存在'}, status_code=404)
+        return service.store.history_page(session_id, before=before)
 
     @app.post('/api/sessions/{session_id}/decisions/{decision_id}')
     async def decide(session_id, decision_id, request: Request):
@@ -760,15 +771,15 @@ class WorkbenchServer(uvicorn.Server):
                             raise ValueError('会话已不存在。')
                         return Path(session['workspace'])
 
-                    service.panel = PanelBridge(self.url, workspace_for_file)
+                    service.panel = PanelBridge(self.url, workspace_for_file, activation_event=DESKTOP_ACTIVATION_EVENT)
                 self.window_monitor = asyncio.create_task(self._monitor_window())
 
     async def _monitor_window(self):
         panel = self.config.app.state.service.panel
         if panel:
-            while panel.proc.poll() is None:
-                await asyncio.sleep(0.25)
-            self.window_launch_failed = panel.proc.returncode != 0
+            while not panel.exit_requested.is_set() and panel.proc.poll() is None:
+                await asyncio.sleep(0.05)
+            self.window_launch_failed = not panel.exit_requested.is_set() and panel.proc.returncode != 0
             self.should_exit = True
             return
         if self.browser is None or not await _wait_for_window_close(self.browser):
@@ -786,19 +797,34 @@ class WorkbenchServer(uvicorn.Server):
             user32.PostMessageW.argtypes = (wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
             for hwnd in _app_windows(self.browser.pid):
                 user32.PostMessageW(hwnd, 0x0010, 0, 0)
+        service = self.config.app.state.service
+        panel = service.panel
+        if panel and panel.exit_requested.is_set():
+            self.config.timeout_graceful_shutdown = 0.35
+            await asyncio.gather(
+                super().shutdown(sockets=sockets),
+                asyncio.to_thread(panel.proc.wait),
+                *(asyncio.to_thread(service.close_browser, session_id, close_panel=False)
+                  for session_id in list(service.controllers)),
+                self._abort_tasks(timeout=1),
+                return_exceptions=True,
+            )
+            return
         await super().shutdown(sockets=sockets)
-        panel = self.config.app.state.service.panel
         if panel and panel.proc.poll() is None:
             await asyncio.to_thread(panel.stop)
-        for session_id in list(self.config.app.state.service.controllers):
-            await asyncio.to_thread(self.config.app.state.service.close_browser, session_id)
+        for session_id in list(service.controllers):
+            await asyncio.to_thread(service.close_browser, session_id)
+        await self._abort_tasks(timeout=5)
+
+    async def _abort_tasks(self, timeout):
         if self.started:
             controllers = list(self.config.app.state.service.controllers.values())
             active = [controller for controller in controllers if controller.task and not controller.task.done()]
             for controller in active:
                 controller.abort()
             if active:
-                await asyncio.wait([controller.task for controller in active], timeout=5)
+                await asyncio.wait([controller.task for controller in active], timeout=timeout)
 
 
 def _bind_workbench_socket(port=None):
@@ -819,11 +845,18 @@ def _bind_workbench_socket(port=None):
         raise
 
 
-def main():
+def main(argv=None, *, desktop=False):
     parser = argparse.ArgumentParser()
     parser.add_argument('--port', type=int, help='fixed port; otherwise try 8765 and fall back automatically')
-    parser.add_argument('--open', action='store_true', help='run only while the dedicated app window is open')
-    args = parser.parse_args()
+    parser.add_argument('--open', action='store_true', default=desktop, help='run only while the dedicated app window is open')
+    args = parser.parse_args(argv)
+    instance = desktop_instance() if args.open and os.name == 'nt' else nullcontext(True)
+    with instance as primary:
+        if primary:
+            _serve(args, parser)
+
+
+def _serve(args, parser):
     try:
         listener = _bind_workbench_socket(args.port)
     except OSError as error:
