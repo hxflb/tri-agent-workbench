@@ -6,6 +6,8 @@
 
 **单文件 EXE：**在 Windows x64 上双击 `Tri-Agent-Workbench-Windows-x64.exe`，不会显示 PowerShell 窗口。需要 Microsoft Edge WebView2 运行时；启动工作台本身不用安装 Python 或 Node.js，独立的 Playwright 浏览器工具仍需 Node.js 20+，模型 CLI 仍须按各自指引安装和登录。启动失败时查看 `%LOCALAPPDATA%\TriAgentWorkbench\desktop.log`。
 
+从 [GitHub Releases](https://github.com/hxflb/tri-agent-workbench/releases) 下载 EXE；同页的 `SHA256SUMS.txt` 可用于校验下载。EXE 未签名，Windows 可能显示安全提示。升级前请从托盘右键选择「退出」，而不是只关闭窗口，然后换用新 EXE；无需迁移会话或设置。
+
 **从源码启动：**在仓库根目录双击 `start-workbench.bat`。命令提示符可能短暂闪一下，PowerShell 和后端随后在后台运行。启动失败时，查看 `src/.runtime/startup/` 下对应的 `startup.log` 和 `startup-error.log`。
 
 如果需要在终端查看实时输出或传入启动参数，可在仓库根目录运行：
@@ -47,7 +49,9 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\src\start-web.ps1
 
 ### 停止与重发
 
-方案自动通过后，输入框上方会出现与「本轮文件变更」同样式的折叠条目。只有一份方案时，点击即可读正文；双门禁都自动通过时，点击「2个方案审批已自动通过」，再从列表中选择一道门禁查看详情。圆桌显示获批的讨论内容。横幅只属于当前编排，流程结束或停止后关闭；它不代表执行结果已通过验收。
+方案自动通过后，输入框上方会出现折叠条目。只有一份方案时，点击即可读正文；双门禁都自动通过时，可从列表中选择一道门禁查看详情。圆桌显示获批的讨论内容。此提示只属于当前编排，流程结束或停止后关闭；它不代表执行结果已通过验收。
+
+「本轮文件变更」仅在本轮结束且记录到文件变更时显示。展开后可切换查看此前轮次。
 
 - **单 Agent**：点击方形停止按钮，直接结束本轮并回到输入状态，不弹菜单。停止完成后可在同一会话打开「运行设置」，也可「编辑并重发」原请求。
 - **多 Agent**：点击方形停止按钮，选择「停止当前调用」或「停止整个工作流」。前者不会主动中断其他并行调用；后者结束本轮，之后可「编辑并重发」原请求，但会从头运行。

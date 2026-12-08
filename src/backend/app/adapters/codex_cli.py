@@ -319,7 +319,7 @@ class CodexAdapter(AgentAdapter):
         try:
             binary = self._binary(profile)
             proc = subprocess.run([binary, '--version'], capture_output=True, timeout=20,
-                                  env=_env(binary))
+                                  env=_env(binary), creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
         except (OSError, ValueError, subprocess.TimeoutExpired) as error:
             return Status(False, f'Codex CLI 不可用：{error}')
         version = proc.stdout.decode('utf-8', 'replace').strip()
@@ -692,4 +692,5 @@ class CodexAdapter(AgentAdapter):
 
     @staticmethod
     def _kill(proc):
-        subprocess.run(['taskkill', '/PID', str(proc.pid), '/T', '/F'], capture_output=True, timeout=5)
+        subprocess.run(['taskkill', '/PID', str(proc.pid), '/T', '/F'], capture_output=True, timeout=5,
+                       creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))

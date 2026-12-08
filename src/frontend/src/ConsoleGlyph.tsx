@@ -13,6 +13,7 @@ const paths = {
   register: 'M10 13a4 4 0 0 0 6 1l4-4a4 4 0 0 0-6-6l-2 2m2 5a4 4 0 0 0-6-1l-4 4a4 4 0 0 0 6 6l2-2',
   unregister: 'm4 4 16 16M7 11l-3 3a4 4 0 0 0 6 6l3-3m-2-10 3-3a4 4 0 0 1 6 6l-3 3',
   check: 'M20 12a8 8 0 1 1-3-6m-8 6 3 3 8-9',
+  changes: 'M13 3H6v18h12V8zm0 0v5h5M9 12h6m-6 4h6',
   refresh: 'M20 4v5h-5m5 0a8 8 0 0 0-14-3L4 9m0 11v-5h5m-5 0a8 8 0 0 0 14 3l2-3',
   console: 'm4 8 8-5 8 5-8 5zM4 12l8 5 8-5M4 16l8 5 8-5',
 };

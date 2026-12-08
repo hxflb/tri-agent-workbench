@@ -432,6 +432,90 @@ async function checkDesktopConversation(browser) {
   } finally { await page.close(); }
 }
 
+async function checkTurnPanels(browser) {
+  const page = await browser.newPage({ viewport: { width: 390, height: 700 } });
+  const plans = ['gate1', 'gate2'].map((name, index) => ({ id: name, name, kind: 'plan', payload: { plan: `方案正文 ${index + 1}` } }));
+  const sessionPath = `/api/sessions/${session.id}`;
+  let selectedRound;
+  let approvedPlans = plans;
+  let active;
+  let hasChanges;
+  let socket;
+  let reads = 0;
+  async function checkPanelHover(title) {
+    const summary = title.locator('..');
+    await summary.hover();
+    assert.ok(await summary.evaluate(node => {
+      const row = getComputedStyle(node);
+      const fill = getComputedStyle(node, '::before');
+      return row.backgroundColor === 'rgba(0, 0, 0, 0)' && fill.backgroundColor !== row.backgroundColor &&
+        ['top', 'right', 'bottom', 'left'].every(edge => parseFloat(fill[edge]) > 0) &&
+        parseFloat(fill.borderRadius) > 0;
+    }), 'Hover fill should be rounded and inset from the title row edges');
+  }
+  try {
+    await page.routeWebSocket('**/ws/**', connection => { socket = connection; });
+    await page.route('**/*', route => {
+      const { pathname, searchParams } = new URL(route.request().url());
+      if (pathname === sessionPath) return route.fulfill({ json: { ...session, active, orchestrating: active, auto_approved_plans: approvedPlans, events: [], pending: [], usage: [], attachments: [] } });
+      if (pathname === `${sessionPath}/changes`) {
+        reads += 1;
+        selectedRound = searchParams.get('number');
+        const files = hasChanges ? ['added', 'modified', 'deleted'].map(status => ({ path: `${status}/${'long-file-name-'.repeat(8)}.txt`, status })) : [];
+        return route.fulfill({ json: { total: 2, report: { files } } });
+      }
+      if (pathname.startsWith('/api/')) return route.fulfill({ json: fixtures[pathname] ?? { logged_in: false } });
+      return route.fulfill({ path: path.join(__dirname, '../../../frontend/dist', pathname === '/' ? 'index.html' : pathname) });
+    });
+    active = false;
+    hasChanges = false;
+    await page.goto('http://workbench.test/?token=layout-test');
+    const emptyReport = page.waitForResponse(response => response.url().includes(`${sessionPath}/changes?number=0`));
+    await page.locator('.session-item').getByText(session.task).click();
+    assert.deepEqual((await (await emptyReport).json()).report.files, []);
+    assert.equal(await page.locator('.thread-changes').count(), 0);
+    for (const [theme, width, shownPlans] of [['light', 390, plans], ['dark', 1100, plans.slice(0, 1)]]) {
+      approvedPlans = shownPlans;
+      active = true;
+      hasChanges = true;
+      socket = undefined;
+      const initialReads = reads;
+      await page.emulateMedia({ colorScheme: theme });
+      await page.setViewportSize({ width, height: 700 });
+      await page.goto('http://workbench.test/?token=layout-test');
+      await page.locator('.session-item').getByText(session.task).click();
+      const changes = page.locator('summary').getByText('本轮文件变更', { exact: true });
+      const approval = page.locator('summary').getByText(/方案审批已自动通过/);
+      await approval.click();
+      await checkPanelHover(approval);
+      if (shownPlans.length > 1) {
+        await page.locator('summary').getByText('第一道门禁方案').click();
+        assert.ok(await page.getByText('方案正文 1').isVisible());
+        await page.locator('summary').getByText('第二道门禁方案').click();
+        assert.ok(!(await page.getByText('方案正文 1').isVisible()));
+        assert.ok(await page.getByText('方案正文 2').isVisible());
+      } else assert.ok(await page.getByText('方案正文 1').isVisible());
+      assert.equal(await changes.count(), 0);
+      assert.equal(reads, initialReads);
+      assert.ok(socket, 'The active turn should have a WebSocket connection');
+      active = false;
+      socket.send(JSON.stringify({ type: 'finished', session_id: session.id }));
+      await checkPanelHover(changes);
+      await changes.locator('..').press('Enter');
+      const files = page.getByRole('list', { name: '变更文件' });
+      await files.waitFor();
+      assert.equal(reads, initialReads + 1);
+      assert.deepEqual(await files.locator('.change-status').allTextContents(), ['新增', '修改', '删除']);
+      assert.ok(await files.evaluate(list => list.scrollWidth <= list.clientWidth));
+      await page.getByLabel('对话轮次').selectOption('1');
+      await files.waitFor();
+      assert.equal(selectedRound, '1');
+      await checkPanelHover(changes);
+    }
+    console.log('PASS: turn panels in light/dark themes, round selection, and approval disclosures');
+  } finally { await page.close(); }
+}
+
 async function checkHistoryPagination(browser) {
   const page = await browser.newPage({ viewport: { width: 1000, height: 620 } });
   const first = { ...session, id: 'slow-history', task: 'Slow history' };
@@ -519,6 +603,8 @@ async function checkHistoryPagination(browser) {
 async function run() {
   const browser = await chromium.launch({ channel: 'msedge', headless: true });
   try {
+    await checkTurnPanels(browser);
+    if (process.argv.includes('--turn-panels')) return;
     await checkDesktopConversation(browser);
     await checkHistoryPagination(browser);
     await checkStreamingTurn(browser);

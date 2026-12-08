@@ -28,7 +28,7 @@
 
 **验证边界**：本次未调用真实模型、未执行真实 CLI 安装，未复验原生桌面。12 月 7 日的独立 WinForms 窗口检查及目录迁移时的 HTTP 200 是历史证据，不能替代本轮正式桌面或跨 Harness 实站验收。
 
-开发基线仍为 `0.1.0`，本轮调整记在 [VERSIONS](VERSIONS.md) 的“尚未发布”。设计与契约见 [DESIGN](DESIGN.md) 和 [MCP](MCP.md)，未实施功能见 [TODO](TODO.md)。历次工作和验证边界见下文倒序记录。
+首个正式版本为 `v0.1.0`，下载与升级说明见 [VERSIONS](VERSIONS.md)。设计与契约见 [DESIGN](DESIGN.md) 和 [MCP](MCP.md)，未实施功能见 [TODO](TODO.md)。历次工作和验证边界见下文倒序记录。
 
 ## 接手说明
 
@@ -40,6 +40,12 @@
 6. **补停止与重发实测。** 用临时会话分别检查单 Agent 一键停止、多 Agent 停止 Low 后 Top 接续验收，以及停止整个工作流；按 [TODO](TODO.md) 记录各 CLI 的进程清理和原生会话续接结果。
 
 ## 已完成工作（由近到远）
+
+### 2026-12-08｜v0.1.0 首发与专项验证
+
+- GitHub Release 附件为未签名的 Windows x64 单文件 EXE 和 `SHA256SUMS.txt`；本地 `release/` 不进入源码提交。发行版使用 Windows 原生通知，换用新版前须从托盘退出旧实例。
+- 前端生产构建与 `node developer/tests/frontend/console-layout.smoke.cjs --turn-panels` 专项回归通过，覆盖本轮空报告隐藏、结束后有变更才显示、历史轮次切换、深浅主题和圆角悬停。
+- 68 项 CLI 相关测试通过；新旧 EXE 对照验证后台 CLI 探测不再创建控制台。未用真实模型验收此次发行版；下文的托盘、单实例与 MCP 检查来自此前的打包验证，不等同于真实模型端到端验收。
 
 ### 2026-12-08｜Windows 单文件构建与本地验收
 

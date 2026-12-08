@@ -279,7 +279,8 @@ class DshAdapter(AgentAdapter):
     def check_health(self, profile):
         try:
             binary = self._binary(profile)
-            proc = subprocess.run(_wrap(binary) + ['--version'], capture_output=True, timeout=30)
+            proc = subprocess.run(_wrap(binary) + ['--version'], capture_output=True, timeout=30,
+                                  creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
         except (OSError, ValueError, subprocess.TimeoutExpired) as error:
             return Status(False, f'DSH 不可用：{error}')
         version = proc.stdout.decode('utf-8', 'replace').strip()
@@ -398,4 +399,5 @@ class DshAdapter(AgentAdapter):
     def abort(self):
         proc = self._proc
         if proc and proc.poll() is None:
-            subprocess.run(['taskkill', '/PID', str(proc.pid), '/T', '/F'], capture_output=True)
+            subprocess.run(['taskkill', '/PID', str(proc.pid), '/T', '/F'], capture_output=True,
+                           creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))

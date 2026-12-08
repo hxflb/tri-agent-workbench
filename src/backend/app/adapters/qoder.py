@@ -220,7 +220,8 @@ class QoderAdapter(AgentAdapter):
     def _run(self, args, profile, *, input_bytes=None, timeout=30):
         return subprocess.run(_wrap(self._binary(profile)) + args, input=input_bytes,
                               stdin=subprocess.DEVNULL if input_bytes is None else None,
-                              capture_output=True, timeout=timeout, env=_env(profile))
+                              capture_output=True, timeout=timeout, env=_env(profile),
+                              creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
 
     def check_health(self, profile):
         try:
@@ -374,4 +375,4 @@ class QoderAdapter(AgentAdapter):
         proc = self._proc
         if proc and proc.poll() is None:
             subprocess.run(['taskkill', '/PID', str(proc.pid), '/T', '/F'],
-                           capture_output=True)
+                           capture_output=True, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))

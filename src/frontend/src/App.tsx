@@ -12,7 +12,7 @@ import { clipboardAttachmentTransfer, hasFileTransfer, localAttachmentPaths, mer
 import { stoppedRequest } from './stoppedRequest';
 import { MessageQueue, type QueuedMessage } from './MessageQueue';
 import { moveQueuedMessage, queuedHead, removeQueuedMessage, shouldEnqueue, type MessageQueueState } from './queueState';
-import { WorkspaceChanges } from './WorkspaceChanges';
+import { TurnPanelSummary, WorkspaceChanges } from './WorkspaceChanges';
 import { batchConversationFileChecks, ConversationFileAction, ConversationFileCheck, FileLink, FileMention, FileText, linkMarkdownFiles } from './ConversationFiles';
 import { CodeLines, ConversationWebLink, OpenConversationUrl } from './ConversationCode';
 import { webLinks } from './webLinks';
@@ -2236,18 +2236,17 @@ export default function App() {
           </div>
         </section>
 
-        {current && <WorkspaceChanges key={current.id} id={current.id} active={current.active}
-          revision={current.events.filter(event => event.kind === 'user_message').length} api={api} />}
+        {current && !current.active && <WorkspaceChanges key={current.id} id={current.id} api={api} />}
         {!!approvedPlans.length &&
           <details className="thread-changes" key={approvedPlans[0].id}>
-            <summary>{bothGatesApproved ? '2个方案审批已自动通过' : '方案审批已自动通过，点击查看方案详情'}</summary>
+            <TurnPanelSummary title={bothGatesApproved ? '2 个方案审批已自动通过' : '方案审批已自动通过'} icon="check" />
             <section className="change-panel" aria-label={bothGatesApproved ? '自动通过的方案列表' : '自动通过的方案详情'}>
               {approvedPlans.map(plan => {
                 const title = plan.name === 'gate1' ? '第一道门禁方案' : plan.name === 'gate2' ? '第二道门禁方案' : decisionTitle(plan);
                 const body = <MessageBody text={decisionText(plan)} />;
                 return bothGatesApproved ? <details className="approved-plan" name={`approved-plan-${approvedPlans[0].id}`} key={plan.id}>
-                  <summary>{title}</summary>{body}
-                </details> : <section key={plan.id}><h3>{title}</h3>{body}</section>;
+                  <TurnPanelSummary title={title} /><div className="approved-plan-body">{body}</div>
+                </details> : <section className="approved-plan" key={plan.id}><h3>{title}</h3><div className="approved-plan-body">{body}</div></section>;
               })}
             </section>
           </details>}
