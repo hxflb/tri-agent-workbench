@@ -1,5 +1,5 @@
-/.runtime/
-/developer/artifacts/
+/src/.runtime/
+/src/developer/artifacts/
 /.codex/
 /.claude/
 /.qoder/
